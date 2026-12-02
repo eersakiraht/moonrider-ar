@@ -234,8 +234,18 @@ AFRAME.registerSystem('webcam-hands', {
   loadTracker: function () {
     const script = document.createElement('script');
     script.src = ASSET_PATH + 'hands.js';
-    script.onload = () => {
+    script.onload = () => this.createTracker();
+    script.onerror = () => this.setStatus('wcTracker', 'files missing', false);
+    document.head.appendChild(script);
+  },
+
+  // Creates (or re-creates, after a stall) the MediaPipe hand tracker.
+  createTracker: function () {
+    {
       try {
+        this.trackerReady = false;
+        this.busy = false;
+        this.lastResultAt = performance.now();
         this.tracker = new window.Hands({ locateFile: file => ASSET_PATH + file });
         this.tracker.setOptions({
           maxNumHands: 2,
@@ -247,6 +257,7 @@ AFRAME.registerSystem('webcam-hands', {
         this.tracker.onResults(results => this.onResults(results));
         this.tracker.initialize().then(() => {
           this.trackerReady = true;
+          this.lastResultAt = performance.now();
           this.setStatus('wcTracker', 'ready', true);
         }).catch(err => {
           console.error('[webcam-hands] tracker init failed', err);
@@ -256,25 +267,81 @@ AFRAME.registerSystem('webcam-hands', {
         console.error('[webcam-hands] tracker error', err);
         this.setStatus('wcTracker', 'failed', false);
       }
-    };
-    script.onerror = () => this.setStatus('wcTracker', 'files missing', false);
-    document.head.appendChild(script);
+    }
+  },
+
+  // Throws away a stuck tracker and starts a fresh one.
+  restartTracker: function (why) {
+    if (this.restarting) { return; }
+    this.restarting = true;
+    console.warn('[webcam-hands] restarting hand tracker:', why);
+    this.setStatus('wcTracker', 'restarting…', false);
+    const old = this.tracker;
+    this.tracker = null;
+    this.trackerReady = false;
+    const done = () => { this.restarting = false; this.createTracker(); };
+    try {
+      Promise.resolve(old && old.close()).catch(() => {}).then(done);
+    } catch (e) { done(); }
+  },
+
+  // Keeps tracking alive during long songs: restarts the camera or the tracker if either stops.
+  watchdog: function (now) {
+    const since = now - (this.lastWatchdog || 0);
+    if (since < 500) { return; }
+    // The page was in the background (no animation frames): don't count that as a stall.
+    if (since > 2000) { this.lastResultAt = now; this.sendStart = now; }
+    this.lastWatchdog = now;
+    const video = this.video;
+    const track = this.stream && this.stream.getVideoTracks()[0];
+    if (this.stream && (!track || track.readyState === 'ended')) {
+      this.stream = null;
+      this.setStatus('wcCam', 'reconnecting…', false);
+      this.startCamera();
+      return;
+    }
+    if (video.srcObject && video.paused) { video.play().catch(() => {}); }
+    if (!this.trackerReady || this.restarting) { return; }
+    // A frame sent to MediaPipe never came back.
+    if (this.busy && now - this.sendStart > 2000) {
+      this.restartTracker('frame stuck');
+      return;
+    }
+    // Camera is running but the tracker has produced nothing for a while.
+    if (now - this.lastResultAt > 4000 && video.readyState >= 2) {
+      this.restartTracker('no results');
+    }
   },
 
   processFrame: function () {
     requestAnimationFrame(this.processFrame);
+    const now = performance.now();
+    this.watchdog(now);
     const video = this.video;
-    if (!this.trackerReady || this.busy || video.readyState < 2) { return; }
+    if (!this.trackerReady || !this.tracker || this.busy || video.readyState < 2) { return; }
     if (video.currentTime === this.lastVideoTime) { return; }
     this.lastVideoTime = video.currentTime;
     this.busy = true;
-    this.tracker.send({ image: video })
+    this.sendStart = now;
+    const tracker = this.tracker;
+    let p;
+    try { p = tracker.send({ image: video }); } catch (err) { p = Promise.reject(err); }
+    Promise.resolve(p)
       .catch(err => console.warn('[webcam-hands]', err))
-      .then(() => { this.busy = false; });
+      .then(() => { if (this.tracker === tracker) { this.busy = false; } });
   },
 
   // Called by MediaPipe with the hands it found in the latest frame.
   onResults: function (results) {
+    this.lastResultAt = performance.now();
+    try {
+      this.handleResults(results);
+    } catch (err) {
+      console.warn('[webcam-hands] results error', err);
+    }
+  },
+
+  handleResults: function (results) {
     const now = performance.now();
     this.trackedFrames = (this.trackedFrames || 0) + 1;
     if (!this.fpsStart) { this.fpsStart = now; }

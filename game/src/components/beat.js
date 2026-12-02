@@ -48,6 +48,7 @@ const MODELS = {
 };
 
 const WEAPON_COLORS = { right: 'blue', left: 'red' };
+const WEBCAM_MODE = AFRAME.utils.getUrlParameter('webcam') !== 'false';
 
 const ROTATIONS = {
   right: 0,
@@ -185,6 +186,10 @@ AFRAME.registerComponent('beat-system', {
       beat.onHit(correctWeapon.el);
       return;
     }
+
+    // Webcam edition: the wrong-coloured hand simply passes through the beat
+    // (pink beats are only hit by the left hand, blue beats only by the right hand).
+    if (WEBCAM_MODE) { return; }
 
     // If not successful hit, check if mismatched hit.
     const wrongWeapon = correctWeapon === weapon1 ? weapon2 : weapon1;

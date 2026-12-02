@@ -1,0 +1,7 @@
+node_modules/
+game/node_modules/
+java-server/bin/
+*.db
+*.log
+.DS_Store
+Thumbs.db

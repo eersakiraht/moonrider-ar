@@ -1,0 +1,662 @@
+/**
+ * Webcam hand tracking for Moon Rider.
+ *
+ * Uses MediaPipe Hands (runs locally in the browser, files in vendor/mediapipe-hands/)
+ * to find your hands in the webcam image, then moves Moon Rider's own #leftHand /
+ * #rightHand entities (sabers in Classic mode, fists in Punch mode) to where your
+ * hands appear on screen. Moon Rider's normal collision code then does the hitting.
+ *
+ * - The webcam image is shown mirrored behind the game (AR-style). Press B or the
+ *   on-screen button to switch to the original space background.
+ * - Menus: hold a hand still over a button for about 1 second to click it
+ *   (or just use the mouse).
+ *
+ * URL options:
+ *   ?webcam=false   original Moon Rider (no webcam)
+ *   ?reach=1.3      amplify hand movement (default 1.15). Bigger = less arm movement needed.
+ *   ?full=true      slower but more accurate hand model (default is the fast "lite" model)
+ *   ?space=true     start with the space background instead of the camera
+ *   ?camera=back    use the back camera (default on phones/tablets) and hit with fingertips
+ *   ?camera=front   use the front/laptop webcam (default on laptops) and hit with your palms
+ *
+ * Back camera ("phone on a stand"): stand behind the phone, watch the screen and reach your
+ * hands in front of the back camera. The picture is not mirrored, your left index fingertip
+ * hits pink beats and your right index fingertip hits blue beats.
+ */
+const getParam = AFRAME.utils.getUrlParameter;
+const WEBCAM = getParam('webcam') !== 'false';
+const IS_MOBILE = AFRAME.utils.device.isMobile() || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+const START_FACING = getParam('camera') === 'back' || getParam('camera') === 'front'
+  ? getParam('camera') : (IS_MOBILE ? 'back' : 'front');
+const ASSET_PATH = 'vendor/mediapipe-hands/';
+const REACH = parseFloat(getParam('reach')) || 1.15;
+const HAND_DEPTH = { classic: 0.75, punch: 0.8, ride: 0.8 }; // metres in front of the camera
+const BLADE_PITCH = THREE.Math.degToRad(22); // saber tips point slightly upward
+const LOST_TIMEOUT = 300; // ms without tracking before a hand is hidden
+// Responsiveness: One-Euro filter (steady when still, instant when moving fast) + prediction.
+const FILTER_MIN_CUTOFF = 1.5; // Hz, lower = steadier when the hand is still
+const FILTER_BETA = 40;        // higher = less lag on fast movement
+const LATENCY_S = 0.06;        // camera + tracking delay we predict ahead to cover
+const PREDICT_MAX_S = 0.15;    // never predict further ahead than this
+const PREDICT_MAX_DIST = 0.15; // max prediction jump (fraction of the camera image)
+const PLAY_CAMERA_Z = 0.5;     // Moon Rider's normal camera position
+// Step back in the menu so the whole menu fits (less on phones, where the screen is small).
+const MENU_CAMERA_Z = parseFloat(getParam('menuzoom')) || (IS_MOBILE ? 1.35 : 1.6);
+const DWELL_MS = 1100; // hover time to click a menu button with your hand
+const CLICK_COOLDOWN_MS = 1400;
+const PALM_POINTS = [0, 5, 9, 13, 17];
+const INDEX_TIP = 8;
+const HIDE_IN_CAMERA_MODE = [
+  '#stage', '#curve', '#tunnelsContainer', '#platform', '#platformShadow', '#tube', '#sideGlows'
+];
+
+window.MOONRIDER_WEBCAM = WEBCAM;
+
+AFRAME.registerSystem('webcam-hands', {
+  init: function () {
+    if (!WEBCAM) { return; }
+    this.hands = { left: this.newHand(), right: this.newHand() };
+    this.facing = START_FACING;
+    this.background = getParam('space') === 'true' ? 'space'
+      : (safeGet('moonriderWebcamBg') || 'camera');
+    this.lastRealMouse = -1e9;
+    this.air = { x: 0, y: 0, has: false, dwellEl: null, dwellStart: 0, cooldownUntil: 0 };
+    this.tmpV = new THREE.Vector3();
+    this.processFrame = this.processFrame.bind(this);
+
+    this.buildDom();
+    this.startCamera();
+    this.loadTracker();
+
+    window.addEventListener('mousemove', evt => {
+      if (evt.isTrusted) { this.lastRealMouse = performance.now(); }
+    });
+    document.addEventListener('keydown', evt => {
+      if (evt.key === 'b' || evt.key === 'B') { this.toggleBackground(); }
+    });
+
+    if (this.el.hasLoaded) { this.setupScene(); } else {
+      this.el.addEventListener('loaded', () => this.setupScene());
+    }
+  },
+
+  newHand: function () {
+    return {
+      x: 0.5, y: 0.5, vx: 0, vy: 0, angle: 0, seen: -1e9, sampleT: 0,
+      filterX: new OneEuroFilter(FILTER_MIN_CUTOFF, FILTER_BETA, 1.0),
+      filterY: new OneEuroFilter(FILTER_MIN_CUTOFF, FILTER_BETA, 1.0)
+    };
+  },
+
+  // ---------------------------------------------------------------- DOM: video + status panel
+  buildDom: function () {
+    const style = document.createElement('style');
+    style.textContent = `
+      #webcamVideo { position: fixed; inset: 0; width: 100vw; height: 100vh; object-fit: cover;
+        transform: scaleX(-1); z-index: -1; background: #000; }
+      body.webcam-back #webcamVideo { transform: none; }
+      body.webcam-space #webcamVideo { inset: auto 16px 16px auto; width: 240px; height: 135px;
+        z-index: 20; border: 2px solid #6ff9ea; border-radius: 10px; }
+      body.webcam-on { background: transparent !important; }
+      body.webcam-on #subscribeForm { display: none !important; }
+      #vrButton { display: none !important; }
+      #webcamPanel { position: fixed; top: 12px; left: 12px; z-index: 30; font: 13px/1.5 monospace;
+        color: #fff; background: rgba(10, 4, 32, 0.72); border: 1px solid rgba(111, 249, 234, 0.5);
+        border-radius: 10px; padding: 8px 12px; max-width: 360px; pointer-events: auto; }
+      #webcamPanel b { color: #6ff9ea; }
+      #webcamPanel .ok { color: #8dffb0; } #webcamPanel .no { color: #ff9a9a; }
+      #webcamPanel button { font: inherit; color: #14052e; background: #6ff9ea; border: 0;
+        border-radius: 6px; padding: 3px 8px; margin-top: 4px; cursor: pointer; }
+      #webcamPanel .tip { color: #c9c3e6; font-size: 12px; }
+      @media (max-width: 900px), (max-height: 500px) {
+        #webcamPanel { font-size: 10px; line-height: 1.35; padding: 5px 8px; top: 6px; left: 6px; max-width: 260px; }
+        #webcamPanel .tip { font-size: 9px; }
+        #webcamPanel button { padding: 2px 6px; }
+        body.webcam-space #webcamVideo { width: 150px; height: 90px; inset: auto 8px 8px auto; }
+      }
+      #webcamPanel.compact { opacity: 0.75; padding: 4px 8px; font-size: 11px; }
+      #webcamPanel.compact .full { display: none; }
+      #webcamMessage { position: fixed; inset: 0; z-index: 40; display: none; align-items: center;
+        justify-content: center; background: rgba(0, 0, 0, 0.85); color: #fff; font: 18px/1.6 sans-serif;
+        text-align: center; padding: 30px; }
+      #airCursor { position: fixed; z-index: 35; width: 46px; height: 46px; margin: -23px 0 0 -23px;
+        border-radius: 50%; pointer-events: none; display: none;
+        background: conic-gradient(#fff568 var(--p, 0%), rgba(255, 255, 255, 0.15) 0);
+        -webkit-mask: radial-gradient(circle, transparent 14px, #000 15px);
+        mask: radial-gradient(circle, transparent 14px, #000 15px); }
+      #airCursorDot { position: fixed; z-index: 36; width: 12px; height: 12px; margin: -6px 0 0 -6px;
+        border-radius: 50%; background: #fff568; box-shadow: 0 0 10px #fff568; pointer-events: none; display: none; }
+    `;
+    document.head.appendChild(style);
+
+    this.video = document.createElement('video');
+    this.video.id = 'webcamVideo';
+    this.video.autoplay = true;
+    this.video.muted = true;
+    this.video.playsInline = true;
+    document.body.appendChild(this.video);
+
+    this.panel = document.createElement('div');
+    this.panel.id = 'webcamPanel';
+    this.panel.innerHTML =
+      '<div><b>WEBCAM MODE</b> · Camera: <span id="wcCam" class="no">starting…</span></div>' +
+      '<div>Tracker: <span id="wcTracker" class="no">loading…</span> <span id="wcFps"></span></div>' +
+      '<div>Left hand: <span id="wcLeft" class="no">✗</span> · Right hand: <span id="wcRight" class="no">✗</span></div>' +
+      '<div class="full"><button id="wcBg">Background: camera (B)</button> ' +
+      '<button id="wcCamSwitch">Camera: front (C)</button></div>' +
+      '<div class="tip full">Hover a hand over a menu button for 1 s to click. Esc = pause.</div>';
+    document.body.appendChild(this.panel);
+    this.panel.querySelector('#wcBg').addEventListener('click', evt => {
+      evt.stopPropagation();
+      this.toggleBackground();
+    });
+    this.panel.querySelector('#wcCamSwitch').addEventListener('click', evt => {
+      evt.stopPropagation();
+      this.switchCamera();
+    });
+    document.addEventListener('keydown', evt => {
+      if (evt.key === 'c' || evt.key === 'C') { this.switchCamera(); }
+    });
+    this.applyFacingClass();
+
+    this.message = document.createElement('div');
+    this.message.id = 'webcamMessage';
+    document.body.appendChild(this.message);
+
+    this.airRing = document.createElement('div');
+    this.airRing.id = 'airCursor';
+    this.airDot = document.createElement('div');
+    this.airDot.id = 'airCursorDot';
+    document.body.appendChild(this.airRing);
+    document.body.appendChild(this.airDot);
+
+    document.body.classList.add('webcam-on');
+    this.applyBackgroundClass();
+  },
+
+  setStatus: function (id, text, ok) {
+    const el = document.getElementById(id);
+    if (!el) { return; }
+    el.textContent = text;
+    el.className = ok ? 'ok' : 'no';
+  },
+
+  showMessage: function (html) {
+    this.message.innerHTML = '<div>' + html + '</div>';
+    this.message.style.display = 'flex';
+  },
+
+  // ---------------------------------------------------------------- camera + tracker
+  startCamera: function () {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      this.setStatus('wcCam', 'not supported', false);
+      this.showMessage('This browser cannot use the webcam.<br>Please open the game in <b>Google Chrome</b> or <b>Microsoft Edge</b> at <b>http://localhost:3000</b>.');
+      return;
+    }
+    navigator.mediaDevices.getUserMedia({
+      audio: false,
+      // 640x480 is plenty for hand tracking and keeps the tracker fast during songs.
+      video: {
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 30 },
+        facingMode: { ideal: this.facing === 'back' ? 'environment' : 'user' }
+      }
+    }).then(stream => {
+      this.stream = stream;
+      this.video.srcObject = stream;
+      return this.video.play();
+    }).then(() => {
+      this.setStatus('wcCam', 'on (' + this.facing + ')', true);
+      if (!this.frameLoopStarted) {
+        this.frameLoopStarted = true;
+        requestAnimationFrame(this.processFrame);
+      }
+    }).catch(err => {
+      console.error('[webcam-hands] camera error', err);
+      this.setStatus('wcCam', 'blocked', false);
+      const name = err && err.name;
+      let why = 'The webcam could not be started (' + (name || err) + ').';
+      if (name === 'NotAllowedError') {
+        why = 'Camera permission was <b>blocked</b>.<br>Click the camera icon 📷 in the address bar, choose <b>Allow</b>, then reload the page.';
+      } else if (name === 'NotReadableError') {
+        why = 'The webcam is being used by another app (Zoom, Teams, Camera app…).<br>Close that app and reload this page.';
+      } else if (name === 'NotFoundError') {
+        why = 'No webcam was found. Connect a webcam and reload this page.';
+      }
+      const tip = IS_MOBILE
+        ? 'On a phone the game must be opened with the <b>https://</b> address shown in the black window on the laptop.'
+        : 'Tip: open the game at http://localhost:3000 (not the IP address).';
+      this.showMessage(why + '<br><br><small>' + tip + '</small>');
+    });
+  },
+
+  loadTracker: function () {
+    const script = document.createElement('script');
+    script.src = ASSET_PATH + 'hands.js';
+    script.onload = () => {
+      try {
+        this.tracker = new window.Hands({ locateFile: file => ASSET_PATH + file });
+        this.tracker.setOptions({
+          maxNumHands: 2,
+          modelComplexity: getParam('full') === 'true' ? 1 : 0,
+          minDetectionConfidence: 0.5,
+          minTrackingConfidence: 0.4, // keep tracking through fast (blurry) movements
+          selfieMode: this.facing === 'front' // front camera is shown mirrored, back camera is not
+        });
+        this.tracker.onResults(results => this.onResults(results));
+        this.tracker.initialize().then(() => {
+          this.trackerReady = true;
+          this.setStatus('wcTracker', 'ready', true);
+        }).catch(err => {
+          console.error('[webcam-hands] tracker init failed', err);
+          this.setStatus('wcTracker', 'failed', false);
+        });
+      } catch (err) {
+        console.error('[webcam-hands] tracker error', err);
+        this.setStatus('wcTracker', 'failed', false);
+      }
+    };
+    script.onerror = () => this.setStatus('wcTracker', 'files missing', false);
+    document.head.appendChild(script);
+  },
+
+  processFrame: function () {
+    requestAnimationFrame(this.processFrame);
+    const video = this.video;
+    if (!this.trackerReady || this.busy || video.readyState < 2) { return; }
+    if (video.currentTime === this.lastVideoTime) { return; }
+    this.lastVideoTime = video.currentTime;
+    this.busy = true;
+    this.tracker.send({ image: video })
+      .catch(err => console.warn('[webcam-hands]', err))
+      .then(() => { this.busy = false; });
+  },
+
+  // Called by MediaPipe with the hands it found in the latest frame.
+  onResults: function (results) {
+    const now = performance.now();
+    this.trackedFrames = (this.trackedFrames || 0) + 1;
+    if (!this.fpsStart) { this.fpsStart = now; }
+    if (now - this.fpsStart > 1000) {
+      const fps = Math.round(this.trackedFrames * 1000 / (now - this.fpsStart));
+      const el = document.getElementById('wcFps');
+      if (el) { el.textContent = '(' + fps + ' fps)'; }
+      this.trackedFrames = 0;
+      this.fpsStart = now;
+    }
+    const all = results.multiHandLandmarks || [];
+    const info = results.multiHandedness || [];
+    const found = [];
+    for (let i = 0; i < all.length; i++) {
+      const lm = all[i];
+      let x = 0;
+      let y = 0;
+      if (this.facing === 'back') {
+        // Back camera: hit with the index fingertip.
+        x = lm[INDEX_TIP].x;
+        y = lm[INDEX_TIP].y;
+      } else {
+        // Front webcam: use the centre of the palm.
+        for (const p of PALM_POINTS) { x += lm[p].x; y += lm[p].y; }
+        x /= PALM_POINTS.length;
+        y /= PALM_POINTS.length;
+      }
+      // Angle of the hand in the image (wrist → middle knuckle), 0 = fingers pointing up.
+      const angle = Math.atan2(lm[9].x - lm[0].x, lm[0].y - lm[9].y);
+      // MediaPipe's left/right labels assume a mirrored (selfie) picture, so they are only
+      // used with the front camera. With the back camera, the side of the screen decides.
+      const label = this.facing === 'back'
+        ? (x < 0.5 ? 'left' : 'right')
+        : (info[i] && info[i].label === 'Left' ? 'left' : 'right');
+      found.push({ x, y, angle, label });
+    }
+    this.assignHands(found, now);
+  },
+
+  // Decide which detection is the player's left / right hand.
+  assignHands: function (found, now) {
+    const hands = this.hands;
+    if (found.length >= 2) {
+      // Front camera (mirror) and back camera (your own view): your left hand is on the left.
+      found.sort((a, b) => a.x - b.x);
+      found[0].label = 'left';
+      found[found.length - 1].label = 'right';
+      found.length = 2;
+    } else if (found.length === 1) {
+      const f = found[0];
+      const l = hands.left;
+      const r = hands.right;
+      const lRecent = now - l.seen < 500;
+      const rRecent = now - r.seen < 500;
+      if (lRecent && rRecent) {
+        const dl = Math.hypot(f.x - l.x, f.y - l.y);
+        const dr = Math.hypot(f.x - r.x, f.y - r.y);
+        f.label = dl < dr ? 'left' : 'right';
+      } else if (lRecent || rRecent) {
+        // Stay with the hand we were already tracking unless it jumped across the screen.
+        const prev = lRecent ? l : r;
+        const prevLabel = lRecent ? 'left' : 'right';
+        f.label = Math.hypot(f.x - prev.x, f.y - prev.y) < 0.25 ? prevLabel : (f.x < 0.5 ? 'left' : 'right');
+      }
+    }
+    const t = now / 1000;
+    for (const f of found) {
+      const h = hands[f.label];
+      if (now - h.seen > LOST_TIMEOUT) {
+        // Hand (re)appeared: start fresh, no stale velocity.
+        h.filterX.reset();
+        h.filterY.reset();
+        h.vx = h.vy = 0;
+        h.x = h.filterX.filter(f.x, t);
+        h.y = h.filterY.filter(f.y, t);
+      } else {
+        const x = h.filterX.filter(f.x, t);
+        const y = h.filterY.filter(f.y, t);
+        const dt = t - h.sampleT;
+        if (dt > 0.001) {
+          h.vx = h.vx * 0.3 + ((x - h.x) / dt) * 0.7;
+          h.vy = h.vy * 0.3 + ((y - h.y) / dt) * 0.7;
+        }
+        h.x = x;
+        h.y = y;
+      }
+      h.sampleT = t;
+      h.angle = f.angle;
+      h.seen = now;
+    }
+  },
+
+  // ---------------------------------------------------------------- scene setup
+  setupScene: function () {
+    const cameraEl = document.getElementById('camera');
+    // The view must stay fixed so the game lines up with the webcam picture.
+    cameraEl.setAttribute('look-controls', 'enabled', false);
+    cameraEl.setAttribute('wasd-controls', 'acceleration', 0);
+    this.handEls = {
+      left: document.getElementById('leftHand'),
+      right: document.getElementById('rightHand')
+    };
+    this.rigEl = document.getElementById('controllerRig');
+    this.mouseCursor = document.getElementById('mouseCursor');
+    this.hideEls = HIDE_IN_CAMERA_MODE.map(sel => document.querySelector(sel)).filter(Boolean);
+    this.lasers = Array.from(document.querySelectorAll('.weapon .laser'));
+    this.badges = {
+      left: { el: document.getElementById('wcLeft'), ok: false },
+      right: { el: document.getElementById('wcRight'), ok: false }
+    };
+    this.cameraEl = cameraEl;
+    this.leaderboardEl = document.getElementById('leaderboard'); // hidden: leaderboard removed
+    this.newsEl = document.getElementById('news'); // hidden: right-hand introduction panel removed
+    this.platformEls = ['#platform', '#platformShadow'].map(sel => document.querySelector(sel)).filter(Boolean);
+    this.markers = {};
+    for (const side of ['left', 'right']) {
+      this.handEls[side].object3D.position.set(0, -10, 0);
+      // Bright ring on each hand so you can always see where your fists/sabers are.
+      const marker = document.createElement('a-entity');
+      marker.setAttribute('geometry', { primitive: 'torus', radius: 0.055, radiusTubular: 0.008, segmentsTubular: 36 });
+      marker.setAttribute('material', { shader: 'flat', color: side === 'left' ? '#f971c3' : '#6ff9ea', transparent: true, opacity: 0.95, depthTest: false });
+      const dot = document.createElement('a-entity');
+      dot.setAttribute('geometry', { primitive: 'sphere', radius: 0.014 });
+      dot.setAttribute('material', { shader: 'flat', color: '#ffffff', depthTest: false, transparent: true });
+      marker.setAttribute('render-order', 'cursor');
+      dot.setAttribute('render-order', 'cursor');
+      marker.appendChild(dot);
+      this.handEls[side].appendChild(marker);
+      this.markers[side] = marker;
+    }
+    this.ready = true;
+  },
+
+  switchCamera: function () {
+    this.facing = this.facing === 'back' ? 'front' : 'back';
+    this.applyFacingClass();
+    if (this.stream) { this.stream.getTracks().forEach(t => t.stop()); }
+    this.setStatus('wcCam', 'switching…', false);
+    if (this.tracker) { this.tracker.setOptions({ selfieMode: this.facing === 'front' }); }
+    for (const side of ['left', 'right']) { this.hands[side].seen = -1e9; }
+    this.startCamera();
+  },
+
+  applyFacingClass: function () {
+    document.body.classList.toggle('webcam-back', this.facing === 'back');
+    const btn = document.getElementById('wcCamSwitch');
+    if (btn) { btn.textContent = 'Camera: ' + this.facing + ' (C)'; }
+    const tip = this.panel && this.panel.querySelector('.tip');
+    if (tip) {
+      tip.textContent = this.facing === 'back'
+        ? 'Reach in front of the back camera: left fingertip = pink, right fingertip = blue. Hover a fingertip on a button for 1 s (or tap it).'
+        : 'Hover a hand over a menu button for 1 s to click. Esc = pause.';
+    }
+  },
+
+  toggleBackground: function () {
+    this.background = this.background === 'camera' ? 'space' : 'camera';
+    safeSet('moonriderWebcamBg', this.background);
+    this.applyBackgroundClass();
+  },
+
+  applyBackgroundClass: function () {
+    document.body.classList.toggle('webcam-space', this.background === 'space');
+    const btn = document.getElementById('wcBg');
+    if (btn) { btn.textContent = 'Background: ' + this.background + ' (B)'; }
+    if (this.hideEls && this.background === 'space') {
+      // Give the scenery back its normal visibility (same rules as the game's own bindings).
+      const s = this.el.systems.state ? this.el.systems.state.state : {};
+      const rules = {
+        tunnelsContainer: s.isPlaying || s.isPaused,
+        tube: !!s.isPlaying,
+        sideGlows: s.isPlaying || s.isPaused
+      };
+      for (const el of this.hideEls) {
+        el.object3D.visible = el.id in rules ? !!rules[el.id] : true;
+      }
+    }
+  },
+
+  // ---------------------------------------------------------------- per frame
+  tick: function () {
+    if (!WEBCAM || !this.ready) { return; }
+    const now = performance.now();
+    const state = this.el.systems.state ? this.el.systems.state.state : {};
+    const mode = state.gameMode || 'classic';
+    const camera = this.el.camera;
+    if (!camera) { return; }
+
+    const inSong = !!(state.isPlaying || state.isPaused);
+
+    // Step the view back in the menus so everything fits; normal position during songs.
+    const camObj = this.cameraEl.object3D;
+    const targetZ = inSong ? PLAY_CAMERA_Z : MENU_CAMERA_Z;
+    const dz = targetZ - camObj.position.z;
+    camObj.position.z = Math.abs(dz) < 0.005 ? targetZ : camObj.position.z + dz * 0.12;
+
+    // Camera background: hide the space scenery every frame (state bindings may turn it back on).
+    if (this.background === 'camera') {
+      for (const el of this.hideEls) { el.object3D.visible = false; }
+    } else {
+      // Space background: the floor platform would block the view from the stepped-back menu camera.
+      for (const el of this.platformEls) { el.object3D.visible = inSong; }
+    }
+    for (const laser of this.lasers) { laser.object3D.visible = false; }
+    if (this.leaderboardEl) { this.leaderboardEl.object3D.visible = false; }
+    if (this.newsEl) { this.newsEl.object3D.visible = false; }
+
+    // Refresh the camera's and hand-rig's world matrices together (the rig moves along the
+    // road every frame), so camera space → hand space is converted consistently.
+    camera.updateWorldMatrix(true, false);
+    this.rigEl.object3D.updateWorldMatrix(true, false);
+    const tanV = Math.tan(THREE.Math.degToRad(camera.fov) / 2);
+    const tanH = tanV * camera.aspect;
+    const depth = HAND_DEPTH[mode] || 0.8;
+
+    for (const side of ['left', 'right']) {
+      const h = this.hands[side];
+      const el = this.handEls[side];
+      const fresh = now - h.seen < LOST_TIMEOUT;
+      const badge = this.badges[side];
+      if (badge.ok !== fresh) {
+        badge.ok = fresh;
+        badge.el.className = fresh ? 'ok' : 'no';
+        badge.el.textContent = fresh ? '✓' : '✗';
+      }
+
+      if (!fresh) {
+        // Park the hand far away so it can't hit anything.
+        el.object3D.position.set(side === 'left' ? -0.3 : 0.3, -10, 0);
+        el.object3D.visible = false;
+        continue;
+      }
+
+      // Predict slightly ahead (camera + tracking delay) so fast moves don't feel late.
+      const ahead = Math.min((now - h.seen) / 1000 + LATENCY_S, PREDICT_MAX_S);
+      const px = h.x + clamp(h.vx * ahead, -PREDICT_MAX_DIST, PREDICT_MAX_DIST);
+      const py = h.y + clamp(h.vy * ahead, -PREDICT_MAX_DIST, PREDICT_MAX_DIST);
+      const ndc = this.toNdc(px, py);
+      // Point on the camera ray, `depth` metres in front of the camera.
+      const p = this.tmpV.set(ndc.x * tanH * depth, ndc.y * tanV * depth, -depth);
+      camera.localToWorld(p);
+      this.rigEl.object3D.worldToLocal(p);
+
+      el.object3D.position.copy(p);
+      if (mode === 'classic') {
+        el.object3D.rotation.set(BLADE_PITCH, -h.angle * 0.35, 0);
+      } else {
+        el.object3D.rotation.set(0, 0, 0);
+      }
+      el.object3D.visible = true;
+      const marker = this.markers[side];
+      marker.object3D.visible = inSong && mode !== 'ride';
+      const color = side === 'left' ? state.colorPrimary : state.colorSecondary;
+      if (color && color !== marker.dataset.color) {
+        marker.dataset.color = color;
+        marker.setAttribute('material', 'color', color);
+      }
+    }
+
+    const compact = !!state.isPlaying && !state.isPaused;
+    if (compact !== this.compact) {
+      this.compact = compact;
+      this.panel.classList.toggle('compact', compact);
+    }
+
+    this.updateAirCursor(now, state);
+  },
+
+  // Normalised (mirrored) image coords → normalised device coords of the game canvas,
+  // matching the object-fit: cover video on screen, plus the "reach" boost.
+  toNdc: function (u, v) {
+    const vw = this.video.videoWidth || 1280;
+    const vh = this.video.videoHeight || 720;
+    const sw = window.innerWidth;
+    const sh = window.innerHeight;
+    const scale = Math.max(sw / vw, sh / vh);
+    const dw = vw * scale;
+    const dh = vh * scale;
+    const sx = (sw - dw) / 2 + u * dw;
+    const sy = (sh - dh) / 2 + v * dh;
+    let x = (sx / sw) * 2 - 1;
+    let y = -((sy / sh) * 2 - 1);
+    x = clamp(x * REACH, -1.05, 1.05);
+    y = clamp((y + 0.1) * REACH - 0.1, -1.05, 1.05);
+    return { x, y };
+  },
+
+  // ---------------------------------------------------------------- hands-free menu clicking
+  updateAirCursor: function (now, state) {
+    const menuOpen = !state.isPlaying || state.isPaused;
+    const usingMouse = now - this.lastRealMouse < 3000;
+    const hand = now - this.hands.right.seen < LOST_TIMEOUT ? this.hands.right
+      : now - this.hands.left.seen < LOST_TIMEOUT ? this.hands.left : null;
+    const air = this.air;
+
+    if (!menuOpen || usingMouse || !hand) {
+      this.airRing.style.display = this.airDot.style.display = 'none';
+      air.has = false;
+      air.dwellEl = null;
+      return;
+    }
+
+    const ndc = this.toNdc(hand.x, hand.y);
+    const sx = (ndc.x + 1) / 2 * window.innerWidth;
+    const sy = (1 - ndc.y) / 2 * window.innerHeight;
+    if (!air.has) { air.x = sx; air.y = sy; air.has = true; }
+    air.x += (sx - air.x) * 0.35;
+    air.y += (sy - air.y) * 0.35;
+
+    const canvas = this.el.canvas;
+    canvas.dispatchEvent(new MouseEvent('mousemove', { clientX: air.x, clientY: air.y, bubbles: true }));
+
+    this.airDot.style.display = 'block';
+    this.airDot.style.left = air.x + 'px';
+    this.airDot.style.top = air.y + 'px';
+
+    const cursor = this.mouseCursor.components.cursor;
+    const target = cursor && cursor.intersectedEl;
+    if (!target || now < air.cooldownUntil) {
+      air.dwellEl = null;
+      this.airRing.style.display = 'none';
+      return;
+    }
+    if (target !== air.dwellEl) {
+      air.dwellEl = target;
+      air.dwellStart = now;
+    }
+    const progress = (now - air.dwellStart) / DWELL_MS;
+    this.airRing.style.display = 'block';
+    this.airRing.style.left = air.x + 'px';
+    this.airRing.style.top = air.y + 'px';
+    this.airRing.style.setProperty('--p', Math.min(100, progress * 100) + '%');
+
+    if (progress >= 1) {
+      const opts = { clientX: air.x, clientY: air.y, bubbles: true };
+      canvas.dispatchEvent(new MouseEvent('mousedown', opts));
+      canvas.dispatchEvent(new MouseEvent('mouseup', opts));
+      air.dwellEl = null;
+      air.cooldownUntil = now + CLICK_COOLDOWN_MS;
+      this.airRing.style.display = 'none';
+    }
+  }
+});
+
+/**
+ * One-Euro filter (Casiez et al. 2012): adaptive low-pass filter. Smooths jitter when the
+ * hand is still, and lets fast movements through with almost no lag.
+ */
+function OneEuroFilter (minCutoff, beta, dCutoff) {
+  this.minCutoff = minCutoff;
+  this.beta = beta;
+  this.dCutoff = dCutoff;
+  this.reset();
+}
+OneEuroFilter.prototype.reset = function () {
+  this.xPrev = null;
+  this.dxPrev = 0;
+  this.tPrev = 0;
+};
+OneEuroFilter.prototype.alpha = function (cutoff, dt) {
+  const tau = 1 / (2 * Math.PI * cutoff);
+  return 1 / (1 + tau / dt);
+};
+OneEuroFilter.prototype.filter = function (x, t) {
+  if (this.xPrev === null) {
+    this.xPrev = x;
+    this.tPrev = t;
+    return x;
+  }
+  const dt = Math.max(t - this.tPrev, 1e-3);
+  const dx = (x - this.xPrev) / dt;
+  const aD = this.alpha(this.dCutoff, dt);
+  const dxHat = aD * dx + (1 - aD) * this.dxPrev;
+  const cutoff = this.minCutoff + this.beta * Math.abs(dxHat);
+  const a = this.alpha(cutoff, dt);
+  const xHat = a * x + (1 - a) * this.xPrev;
+  this.xPrev = xHat;
+  this.dxPrev = dxHat;
+  this.tPrev = t;
+  return xHat;
+};
+
+function clamp (v, min, max) { return Math.min(max, Math.max(min, v)); }
+function safeGet (key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+function safeSet (key, val) { try { localStorage.setItem(key, val); } catch (e) { /* ignore */ } }

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>Moon Rider – Webcam Edition</title>
+    <meta name="og:title" content="Moon Rider">
+    <meta name="twitter:title" content="Moon Rider">
+
+    <meta name="description" content="A free and open source VR music visualization website. Surf the musical road among the stars, moon, and lights.">
+    <meta name="og:description" content="A free and open source VR music visualization website. Surf the musical road among the stars, moon, and lights.">
+    <meta name="twitter:description" content="A free and open source VR music visualization website. Surf the musical road among the stars, moon, and lights.">
+    <meta name="twitter:card" content="summary">
+
+    <meta property="og:image" content="https://supermedium.com/moonrider/assets/img/splash.jpg">
+    <meta property="twitter:image" content="https://supermedium.com/moonrider/assets/img/splash.jpg">
+
+    <link rel="shortcut icon" href="assets/img/favicon.png" type="image/x-icon">
+    <script src="vendor/aframe-1.3.0-2c4509a.min.js"></script>
+    <script src="build/build.js?v=3"></script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <div id="vrButton" title="Enter VR / Fullscreen"><p>Click Here to Enter VR</p></div>
+
+    <script async src="https://www.googletagmanager.com/gtag/js?id=UA-111391431-16"></script>
+    <script>
+      window.dataLayer = window.dataLayer || [];
+      function gtag(){dataLayer.push(arguments);}
+      gtag('js', new Date());
+      gtag('config', 'UA-111391431-16');
+    </script>
+
+    <div id="subscribeForm">
+      <h2>Get Updates on Our Upcoming VR Projects!</h2>
+      <form>
+        <input name="email" type="email" placeholder="Email address">
+        <button class="submit" type="submit">Subscribe</button>
+      </form>
+      <p>Also chat with us on <a href="https://moonrider.xyz/discord">moonrider.xyz/discord</a></p>
+      <span id="subscribeClose">&times;</span>
+    </div>
+
+  </body>
+</html>

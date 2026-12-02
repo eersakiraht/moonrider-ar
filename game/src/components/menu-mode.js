@@ -28,7 +28,8 @@ AFRAME.registerComponent('menu-mode', {
       const mode = item.dataset.mode;
       const name = item.dataset.name;
       this.el.sceneEl.emit('gamemode', mode, false);
-      if (this.data.hasVR) {
+      // Ride mode has no notes, so it is never remembered: the next song starts with notes again.
+      if (this.data.hasVR && mode !== 'ride') {
         localStorage.setItem('gameMode', name);
       }
       this.setModeOption(name);
@@ -37,8 +38,11 @@ AFRAME.registerComponent('menu-mode', {
 
   update: function () {
     if (this.data.hasVR) {
-      this.setModeOption(localStorage.getItem('gameMode') || 'punchvr');
-      this.el.sceneEl.emit('gamemode', modeMap[localStorage.getItem('gameMode') || 'punchvr']);
+      let saved = localStorage.getItem('gameMode');
+      if (!saved || modeMap[saved] === 'ride' || !(saved in modeMap)) { saved = 'punchvr'; }
+      localStorage.setItem('gameMode', saved);
+      this.setModeOption(saved);
+      this.el.sceneEl.emit('gamemode', modeMap[saved]);
     } else {
       this.setModeOption('ride2d');
     }

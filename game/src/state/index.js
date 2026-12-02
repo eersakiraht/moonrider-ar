@@ -2,6 +2,11 @@
 import COLORS from '../constants/colors';
 // Webcam hand-tracking mode is on unless ?webcam=false (see components/webcam-hands.js).
 const WEBCAM = AFRAME.utils.getUrlParameter('webcam') !== 'false';
+function savedGameMode () {
+  let mode = null;
+  try { mode = localStorage.getItem('gameMode'); } catch (e) { /* ignore */ }
+  return mode === 'classicvr' ? 'classic' : 'punch';
+}
 
 const utils = require('../utils');
 const convertBeatmap = require('../lib/convert-beatmap');
@@ -93,7 +98,8 @@ AFRAME.registerState({
     difficultyFilter: 'All',
     difficultyFilterMenuOpen: false,
     favorites: favorites,
-    gameMode: 'ride',
+    // Webcam edition: start in Punch (or the remembered Classic) mode – Ride mode has no notes at all.
+    gameMode: WEBCAM ? savedGameMode() : 'ride',
     genre: '',
     genres: require('../constants/genres'),
     genreMenuOpen: false,
@@ -506,13 +512,19 @@ AFRAME.registerState({
       state.menuDifficultiesIds.length = 0;
 
       const characteristics = JSON.parse(challenge.metadata.characteristics);
+      const SKIP_CHARACTERISTICS = ['90Degree', '360Degree', 'Lightshow'];
+      // Only hide note-less difficulties if the song still has something playable left.
+      const hasPlayable = Object.keys(characteristics).some(c => !SKIP_CHARACTERISTICS.includes(c) &&
+        Object.values(characteristics[c]).some(d => d && d.notes > 0));
       for (const characteristic of Object.keys(characteristics)) {
 
-        if (['90Degree', '360Degree'].includes(characteristic)) continue;
+        // 90/360 need a turning player; Lightshow maps have no notes at all.
+        if (hasPlayable && SKIP_CHARACTERISTICS.includes(characteristic)) continue;
 
         for (const difficulty of Object.keys(characteristics[characteristic])) {
 
           if (characteristics[characteristic][difficulty] === null) continue;
+          if (hasPlayable && !(characteristics[characteristic][difficulty].notes > 0)) continue; // nothing to hit
 
           let difficultyName = difficultyMap[difficulty];
           let renderName = difficultyName;

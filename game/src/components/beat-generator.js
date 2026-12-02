@@ -105,7 +105,7 @@ AFRAME.registerComponent('beat-generator', {
     this.el.addEventListener('ziploaderend', evt => {
       this.beats = evt.detail.beats;
       if (!this.data.challengeId || this.data.hasSongLoadError) { return; }
-      this.beatData = this.beats[this.data.beatmapCharacteristic + '-' + this.data.difficulty];
+      this.beatData = this.pickBeatData();
       this.processBeats();
     });
 
@@ -140,7 +140,7 @@ AFRAME.registerComponent('beat-generator', {
 
       // Process.
       if (!this.data.isZipFetching && this.beats && !this.data.hasSongLoadError) {
-        this.beatData = this.beats[this.data.beatmapCharacteristic + '-' + this.data.difficulty];
+        this.beatData = this.pickBeatData();
         this.processBeats();
       }
 
@@ -150,11 +150,27 @@ AFRAME.registerComponent('beat-generator', {
     }
   },
 
+  // The chosen difficulty, or the closest one that has notes if that one could not be read.
+  pickBeatData: function () {
+    const beats = this.beats || {};
+    const want = this.data.beatmapCharacteristic + '-' + this.data.difficulty;
+    if (beats[want]) { return beats[want]; }
+    const order = ['ExpertPlus', 'Expert', 'Hard', 'Normal', 'Easy'];
+    const start = Math.max(0, order.indexOf(this.data.difficulty));
+    const ids = Object.keys(beats);
+    const ranked = order.slice(start).concat(order.slice(0, start).reverse());
+    for (const ch of ['Standard', this.data.beatmapCharacteristic]) {
+      for (const diff of ranked) { if (beats[ch + '-' + diff]) { return beats[ch + '-' + diff]; } }
+    }
+    console.warn('[beat-generator] difficulty ' + want + ' missing, using ' + ids[0]);
+    return ids.length ? beats[ids[0]] : null;
+  },
+
   /**
    * Load the beat data into the game.
    */
   processBeats: function () {
-    if (this.data.hasSongLoadError) { return; }
+    if (this.data.hasSongLoadError || !this.beatData) { return; }
     // if there is version and first character is 3, convert to 2.xx
     if (this.beatData.version  && this.beatData.version.charAt(0) === '3') {
       this.beatData = convertBeatData_320_to_2xx(this.beatData);

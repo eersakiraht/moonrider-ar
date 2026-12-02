@@ -26,6 +26,8 @@ hand tracking, the menu changes and the Java backend listed below.
 | **AR view**: mirrored webcam picture behind the game (press **B** to switch to the space background) | `webcam-hands.js` |
 | **Hits without VR**: the game treats tracked hands like VR controllers, so real hit detection, combos and the results screen work | `game/src/state/index.js` |
 | **Smoother, faster tracking**: One-Euro filter + motion prediction (~60 ms ahead) to reduce lag on quick moves | `webcam-hands.js` |
+| **Every song has notes**: new beatmap loader reads all BeatSaver formats (v2, v3 and the newest v4), BPM changes, maps in sub-folders and odd files, and falls back to another difficulty if one can't be read; "Lightshow" (no-note) difficulties are hidden | `game/src/lib/beatmap-normalize.js`, `game/src/workers/zip.js` |
+| **Always starts with notes**: the game starts in Punch mode and never remembers Ride mode (Ride has no notes by design) | `game/src/components/menu-mode.js`, `game/src/state/index.js` |
 | **Colour rule**: pink beats can only be hit by the left hand and blue beats only by the right hand – the wrong hand passes through | `game/src/components/beat.js` |
 | **Self-healing tracking**: if hand tracking or the camera stalls during a long song, it restarts automatically within a few seconds | `webcam-hands.js` |
 | **Glowing hand markers** (pink left / blue right) so you can see where your hands are | `webcam-hands.js` |

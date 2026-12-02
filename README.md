@@ -9,6 +9,16 @@ This project turns it into an **augmented-reality game played with your bare han
 shown behind the game, **Google MediaPipe** tracks your hands in real time, and Moon Rider's own fists/sabers
 follow your hands to hit the beats. A **Java backend server** stores every finished song in an **SQLite** database.
 
+## 🙏 Credits – based on the original Moon Rider
+This project is a **modified version of [Moon Rider](https://github.com/supermedium/moonrider)**, the open-source
+VR rhythm game made by **[Supermedium](https://supermedium.com)** (Diego Marcos, Kevin Ngo and contributors).
+All the original gameplay, graphics, music visualisation and game code belong to them – my work is the webcam/AR
+hand tracking, the menu changes and the Java backend listed below.
+
+- Original game: https://github.com/supermedium/moonrider · https://moonrider.xyz
+- License: **MIT**, Copyright © 2018 Supermedium – the original license is kept in [`game/LICENSE`](game/LICENSE)
+- Songs and beatmaps: streamed from [BeatSaver](https://beatsaver.com), made by their community mappers
+
 ## What was changed from the original Moon Rider
 | Change | Where |
 |---|---|
@@ -124,4 +134,14 @@ The Moon Rider game (open source, MIT) with webcam hand tracking added (`src/com
 and the score screen (`src/components/score-backend.js`). The ready-built files are in `game/build/`.
 To change the JavaScript and rebuild it you need Node.js: `cd game`, `npm install --legacy-peer-deps --ignore-scripts`, `npm run build:webcam`.
 
-Credits: Moon Rider by Supermedium (MIT), A-Frame (MIT), MediaPipe Hands by Google (Apache-2.0), SQLite JDBC by xerial (Apache-2.0).
+## Credits & licenses
+| Project | Author | License |
+|---|---|---|
+| [Moon Rider](https://github.com/supermedium/moonrider) (the original game) | Supermedium – Diego Marcos, Kevin Ngo & contributors | MIT ([`game/LICENSE`](game/LICENSE)) |
+| [A-Frame](https://aframe.io) / [three.js](https://threejs.org) | A-Frame & three.js authors | MIT |
+| [MediaPipe Hands](https://github.com/google/mediapipe) | Google | Apache-2.0 |
+| [SQLite JDBC](https://github.com/xerial/sqlite-jdbc) | xerial | Apache-2.0 |
+| Songs & beatmaps | [BeatSaver](https://beatsaver.com) community mappers | owned by their creators |
+
+Moon Rider AR (webcam hand tracking, AR view, score history and Java backend) is built on top of Moon Rider
+and is released under the same MIT license.

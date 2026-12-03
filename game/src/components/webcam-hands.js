@@ -31,7 +31,12 @@ const START_FACING = getParam('camera') === 'back' || getParam('camera') === 'fr
 const ASSET_PATH = 'vendor/mediapipe-hands/';
 const REACH = parseFloat(getParam('reach')) || 1.15;
 const HAND_DEPTH = { classic: 0.75, punch: 0.8, ride: 0.8 }; // metres in front of the camera
-const BLADE_PITCH = THREE.Math.degToRad(22); // saber tips point slightly upward
+// Sword mode on a flat screen: the blade stands up out of your hand (leaning into the scene)
+// and tilts with your hand, instead of pointing at the horizon like in VR.
+const SABER_PITCH = THREE.Math.degToRad(62);    // 90 = straight up, 0 = straight into the screen
+const SABER_ROLL_MAX = THREE.Math.degToRad(75); // how far the blade can tilt sideways
+const SABER_SCALE = 0.62;                       // smaller blade so it doesn't cover the notes
+const ANGLE_SMOOTHING = 0.45;                   // 0..1, higher = blade follows hand tilt faster
 const LOST_TIMEOUT = 300; // ms without tracking before a hand is hidden
 // Responsiveness: One-Euro filter (steady when still, instant when moving fast) + prediction.
 const FILTER_MIN_CUTOFF = 1.5; // Hz, lower = steadier when the hand is still
@@ -429,7 +434,14 @@ AFRAME.registerSystem('webcam-hands', {
         h.y = y;
       }
       h.sampleT = t;
-      h.angle = f.angle;
+      if (now - h.seen > LOST_TIMEOUT) {
+        h.angle = f.angle;
+      } else {
+        // Smooth the hand tilt (wrapping around ±180°) so the blade doesn't jitter.
+        let da = f.angle - h.angle;
+        if (da > Math.PI) { da -= Math.PI * 2; } else if (da < -Math.PI) { da += Math.PI * 2; }
+        h.angle += da * ANGLE_SMOOTHING;
+      }
       h.seen = now;
     }
   },
@@ -586,13 +598,21 @@ AFRAME.registerSystem('webcam-hands', {
       this.rigEl.object3D.worldToLocal(p);
 
       el.object3D.position.copy(p);
+      const marker = this.markers[side];
       if (mode === 'classic') {
-        el.object3D.rotation.set(BLADE_PITCH, -h.angle * 0.35, 0);
+        // Blade stands up from the hand and rolls with the hand's tilt (screen-facing axis).
+        const roll = clamp(-h.angle, -SABER_ROLL_MAX, SABER_ROLL_MAX);
+        el.object3D.rotation.set(SABER_PITCH, 0, roll, 'ZXY');
+        el.object3D.scale.setScalar(SABER_SCALE);
+        marker.object3D.scale.setScalar(1 / SABER_SCALE);
+        marker.object3D.rotation.set(-SABER_PITCH, 0, 0); // keep the ring facing the camera
       } else {
-        el.object3D.rotation.set(0, 0, 0);
+        el.object3D.rotation.set(0, 0, 0, 'XYZ');
+        el.object3D.scale.setScalar(1);
+        marker.object3D.scale.setScalar(1);
+        marker.object3D.rotation.set(0, 0, 0);
       }
       el.object3D.visible = true;
-      const marker = this.markers[side];
       marker.object3D.visible = inSong && mode !== 'ride';
       const color = side === 'left' ? state.colorPrimary : state.colorSecondary;
       if (color && color !== marker.dataset.color) {

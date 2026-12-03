@@ -531,7 +531,10 @@ AFRAME.registerComponent('beat', {
       if (data.type === 'arrow') {
         const blade = weaponEl.components.blade;
         dot = blade.strokeDirectionVector.dot(CUT_DIRECTION_VECTORS[this.cutDirection]);
-        if (dot < ANGLE_DOT_MIN) {
+        if (WEBCAM_MODE) {
+          // Webcam: any swipe cuts the note; following the arrow only earns a higher score.
+          dot = Math.max(dot, 0);
+        } else if (dot < ANGLE_DOT_MIN) {
           this.destroyBeat(weaponEl, false);
           this.wrongHit();
           return;

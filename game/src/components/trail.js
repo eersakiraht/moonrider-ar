@@ -1,5 +1,10 @@
 import COLORS from '../constants/colors';
 
+const WEBCAM = AFRAME.utils.getUrlParameter('webcam') !== 'false';
+// Webcam: a blade that jumps further than this between two frames (hand lost and found again,
+// tracking hiccup) starts a fresh trail instead of drawing a huge streak across the screen.
+const TRAIL_MAX_JUMP = 0.3;
+
 /**
  * Trail effect via geometry.
  */
@@ -319,8 +324,25 @@ AFRAME.registerComponent('trail', {
     this.geometry.attributes.vertexColor.needsUpdate = true;
   },
 
+  // Webcam: forget the trail (and blank the drawn geometry).
+  resetTrail: function () {
+    if (!this.bladeTrajectory.length) { return; }
+    this.bladeTrajectory.length = 0;
+    this.newSample = null;
+    this.geometry.attributes.position.array.fill(0);
+    this.geometry.attributes.vertexColor.array.fill(0);
+    this.geometry.attributes.position.needsUpdate = true;
+    this.geometry.attributes.vertexColor.needsUpdate = true;
+  },
+
   sampleBladePosition: function () {
     let sample;
+
+    if (WEBCAM && (!this.el.object3D.visible || this.el.object3D.position.y < -5)) {
+      // Hand not tracked: no trail.
+      this.resetTrail();
+      return;
+    }
 
     if (this.bladeTrajectory.length === this.maxPoints) {
       // Dump oldest point.
@@ -351,6 +373,11 @@ AFRAME.registerComponent('trail', {
     this.rigContainer.object3D.worldToLocal(sample.top);
     this.rigContainer.object3D.worldToLocal(sample.center);
     this.rigContainer.object3D.worldToLocal(sample.bottom);
+
+    if (WEBCAM) {
+      const last = this.bladeTrajectory[this.bladeTrajectory.length - 1];
+      if (last && last.center.distanceTo(sample.center) > TRAIL_MAX_JUMP) { this.resetTrail(); }
+    }
 
     this.bladeTrajectory.push(sample);
     this.initGeometry();

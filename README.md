@@ -1,6 +1,6 @@
 # Moon Rider AR – Webcam-Based AR Rhythm Game Using Real-Time Hand Tracking
 
-### ▶️ Play now: **https://eersakiraht.github.io/moonrider-ar/**
+### Play now: **https://eersakiraht.github.io/moonrider-ar/**
 Open the link in **Google Chrome** or **Microsoft Edge** on a laptop with a webcam, click **Allow** for the
 camera, stand 1.5–2 m away and raise your hands. Songs load from beatsaver.com (internet needed).
 
@@ -9,7 +9,7 @@ This project turns it into an **augmented-reality game played with your bare han
 shown behind the game, **Google MediaPipe** tracks your hands in real time, and Moon Rider's own fists/sabers
 follow your hands to hit the beats. A **Java backend server** stores every finished song in an **SQLite** database.
 
-## 🙏 Credits – based on the original Moon Rider
+## Credits – based on the original Moon Rider
 This project is a **modified version of [Moon Rider](https://github.com/supermedium/moonrider)**, the open-source
 VR rhythm game made by **[Supermedium](https://supermedium.com)** (Diego Marcos, Kevin Ngo and contributors).
 All the original gameplay, graphics, music visualisation and game code belong to them – my work is the webcam/AR

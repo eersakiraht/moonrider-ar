@@ -149,6 +149,19 @@ AFRAME.registerSystem('score-backend', {
         font: bold 18px monospace; color: #14052e; background: #8dffb0; border-radius: 12px; padding: 10px 18px;
         box-shadow: 0 0 20px #8dffb088; text-align: center; }
       #scoreToast.best { background: #fff568; box-shadow: 0 0 24px #fff568; }
+      /* Live score while playing (the game's own 3D score display only exists in VR). */
+      #liveScore { position: fixed; top: 12px; right: 12px; z-index: 30; display: none; min-width: 170px;
+        font: 13px/1.35 monospace; color: #fff; background: rgba(10, 4, 32, 0.72);
+        border: 1px solid rgba(111, 249, 234, 0.5); border-radius: 10px; padding: 8px 14px; text-align: right;
+        pointer-events: none; }
+      #liveScore.on { display: block; }
+      #liveScore .big { font-size: 26px; font-weight: bold; color: #6ff9ea; letter-spacing: 1px; }
+      #liveScore .row { color: #d9d4f5; }
+      #liveScore .streak { color: #f971c3; font-weight: bold; }
+      @media (max-width: 900px), (max-height: 500px) {
+        #liveScore { top: 6px; right: 6px; padding: 5px 9px; min-width: 120px; font-size: 10px; }
+        #liveScore .big { font-size: 18px; }
+      }
     `;
     document.head.appendChild(style);
 
@@ -191,6 +204,33 @@ AFRAME.registerSystem('score-backend', {
     this.toast = document.createElement('div');
     this.toast.id = 'scoreToast';
     document.body.appendChild(this.toast);
+
+    this.live = document.createElement('div');
+    this.live.id = 'liveScore';
+    this.live.innerHTML = '<div class="label row">SCORE</div><div class="big" id="liveScoreValue">0</div>' +
+      '<div class="row"><span class="streak" id="liveStreak">STREAK 0</span> · <span id="liveAcc">100%</span></div>';
+    document.body.appendChild(this.live);
+    this.liveValue = this.live.querySelector('#liveScoreValue');
+    this.liveStreak = this.live.querySelector('#liveStreak');
+    this.liveAcc = this.live.querySelector('#liveAcc');
+    this.liveKey = '';
+  },
+
+  // Live score in the top-right corner during a song (Punch and Sword mode).
+  updateLiveScore: function (state) {
+    const show = !!(state.isPlaying || state.isPaused) && state.gameMode !== 'ride';
+    this.live.classList.toggle('on', show);
+    if (!show) { return; }
+    const sc = state.score || {};
+    const score = Math.round(Number(sc.score) || 0);
+    const combo = Number(sc.combo) || 0;
+    const acc = Math.round(Number(sc.accuracy !== undefined ? sc.accuracy : 100) || 0);
+    const key = score + '|' + combo + '|' + acc;
+    if (key === this.liveKey) { return; }
+    this.liveKey = key;
+    this.liveValue.textContent = score.toLocaleString();
+    this.liveStreak.textContent = 'STREAK ' + combo;
+    this.liveAcc.textContent = acc + '%';
   },
 
   open: function () {
@@ -250,7 +290,7 @@ AFRAME.registerSystem('score-backend', {
     this.toast.className = best ? 'best' : '';
     this.toast.style.display = 'block';
     clearTimeout(this.toastTimer);
-    this.toastTimer = setTimeout(() => { this.toast.style.display = 'none'; }, 3500);
+    this.toastTimer = setTimeout(() => { this.toast.style.display = 'none'; }, 5000);
   },
 
   saveFinishedSong: function (state) {
@@ -273,7 +313,7 @@ AFRAME.registerSystem('score-backend', {
     };
     backend().then(be => be.saveScore(play)).then(result => {
       this.lastResult = result;
-      this.showSaved(result);
+      this.showSaved(result, play);
     }).catch(e => {
       console.error('[scores] save failed', e);
       this.showToast('Could not save the score: ' + e.message, false);
@@ -281,14 +321,16 @@ AFRAME.registerSystem('score-backend', {
     return play;
   },
 
-  showSaved: function (result) {
+  showSaved: function (result, play) {
     if (result && result.ok) {
+      const mode = play && play.mode === 'classic' ? 'Sword' : play && play.mode === 'punch' ? 'Punch' : '';
+      const head = 'Score ' + Number(play ? play.score : 0).toLocaleString() + (mode ? ' (' + mode + ')' : '') + ' saved';
       if (result.isNewBest && result.previousBest >= 0) {
-        this.showToast('Score saved · NEW BEST! (was ' + Number(result.previousBest).toLocaleString() + ')', true);
+        this.showToast(head + ' · NEW BEST! (was ' + Number(result.previousBest).toLocaleString() + ')', true);
       } else if (result.isNewBest) {
-        this.showToast('Score saved · first play of this song!', true);
+        this.showToast(head + ' · first play of this song!', true);
       } else {
-        this.showToast('Score saved · best is ' + Number(result.previousBest).toLocaleString(), false);
+        this.showToast(head + ' · best is ' + Number(result.previousBest).toLocaleString(), false);
       }
     }
   },
@@ -300,6 +342,7 @@ AFRAME.registerSystem('score-backend', {
     const inMenu = !state.isPlaying && !state.isPaused && !state.isLoading;
     document.body.classList.toggle('wc-menu', inMenu);
     if (!inMenu && this.panel.classList.contains('open')) { this.close(); }
+    this.updateLiveScore(state);
     // A finished song shows the victory screen: save it once.
     if (state.isVictory && !this.wasVictory) { this.saveFinishedSong(state); }
     this.wasVictory = !!state.isVictory;

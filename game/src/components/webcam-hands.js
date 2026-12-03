@@ -37,6 +37,10 @@ const SABER_PITCH = THREE.Math.degToRad(62);    // 90 = straight up, 0 = straigh
 const SABER_ROLL_MAX = THREE.Math.degToRad(75); // how far the blade can tilt sideways
 const SABER_SCALE = 0.62;                       // smaller blade so it doesn't cover the notes
 const ANGLE_SMOOTHING = 0.45;                   // 0..1, higher = blade follows hand tilt faster
+// Sword mode: the tracker updates ~30x a second, but the screen draws 60+ times. The blade glides
+// between tracker updates (a long blade makes every small jump very visible at its tip).
+const SABER_GLIDE_S = 0.028;      // position smoothing time constant (seconds)
+const SABER_TILT_GLIDE_S = 0.05;  // tilt smoothing time constant (seconds)
 const LOST_TIMEOUT = 300; // ms without tracking before a hand is hidden
 // Responsiveness: One-Euro filter (steady when still, instant when moving fast) + prediction.
 const FILTER_MIN_CUTOFF = 1.5; // Hz, lower = steadier when the hand is still
@@ -565,6 +569,8 @@ AFRAME.registerSystem('webcam-hands', {
     // road every frame), so camera space → hand space is converted consistently.
     camera.updateWorldMatrix(true, false);
     this.rigEl.object3D.updateWorldMatrix(true, false);
+    const frameDt = Math.min(0.1, Math.max(0.001, (now - (this.lastTickAt || now)) / 1000));
+    this.lastTickAt = now;
     const tanV = Math.tan(THREE.Math.degToRad(camera.fov) / 2);
     const tanH = tanV * camera.aspect;
     const depth = HAND_DEPTH[mode] || 0.8;
@@ -584,16 +590,38 @@ AFRAME.registerSystem('webcam-hands', {
         // Park the hand far away so it can't hit anything.
         el.object3D.position.set(side === 'left' ? -0.3 : 0.3, -10, 0);
         el.object3D.visible = false;
+        h.glide = false;
         continue;
       }
 
       // Predict slightly ahead (camera + tracking delay) so fast moves don't feel late.
-      const ahead = Math.min((now - h.seen) / 1000 + LATENCY_S, PREDICT_MAX_S);
+      // (Sword mode looks a little further ahead to make up for the blade's glide smoothing.)
+      const ahead = Math.min((now - h.seen) / 1000 + LATENCY_S + (mode === 'classic' ? SABER_GLIDE_S : 0), PREDICT_MAX_S);
       const px = h.x + clamp(h.vx * ahead, -PREDICT_MAX_DIST, PREDICT_MAX_DIST);
       const py = h.y + clamp(h.vy * ahead, -PREDICT_MAX_DIST, PREDICT_MAX_DIST);
       const ndc = this.toNdc(px, py);
+      let nx = ndc.x;
+      let ny = ndc.y;
+      let tilt = h.angle;
+      if (mode === 'classic') {
+        if (!h.glide) {
+          h.glide = true;
+          h.gx = nx; h.gy = ny; h.ga = tilt;
+        } else {
+          const k = 1 - Math.exp(-frameDt / SABER_GLIDE_S);
+          const ka = 1 - Math.exp(-frameDt / SABER_TILT_GLIDE_S);
+          h.gx += (nx - h.gx) * k;
+          h.gy += (ny - h.gy) * k;
+          let da = tilt - h.ga;
+          if (da > Math.PI) { da -= Math.PI * 2; } else if (da < -Math.PI) { da += Math.PI * 2; }
+          h.ga += da * ka;
+        }
+        nx = h.gx; ny = h.gy; tilt = h.ga;
+      } else {
+        h.glide = false;
+      }
       // Point on the camera ray, `depth` metres in front of the camera.
-      const p = this.tmpV.set(ndc.x * tanH * depth, ndc.y * tanV * depth, -depth);
+      const p = this.tmpV.set(nx * tanH * depth, ny * tanV * depth, -depth);
       camera.localToWorld(p);
       this.rigEl.object3D.worldToLocal(p);
 
@@ -601,7 +629,7 @@ AFRAME.registerSystem('webcam-hands', {
       const marker = this.markers[side];
       if (mode === 'classic') {
         // Blade stands up from the hand and rolls with the hand's tilt (screen-facing axis).
-        const roll = clamp(-h.angle, -SABER_ROLL_MAX, SABER_ROLL_MAX);
+        const roll = clamp(-tilt, -SABER_ROLL_MAX, SABER_ROLL_MAX);
         el.object3D.rotation.set(SABER_PITCH, 0, roll, 'ZXY');
         el.object3D.scale.setScalar(SABER_SCALE);
         marker.object3D.scale.setScalar(1 / SABER_SCALE);

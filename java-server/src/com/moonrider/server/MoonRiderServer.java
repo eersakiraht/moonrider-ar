@@ -36,12 +36,17 @@ public class MoonRiderServer {
             System.exit(1);
         }
 
-        File dbFile = new File(System.getProperty("user.dir"), "moonrider_scores.db");
+        // MOONRIDER_DATA: folder for the database (Docker uses /app/data so scores survive restarts).
+        String dataDir = envOr("MOONRIDER_DATA", System.getProperty("user.dir"));
+        new File(dataDir).mkdirs();
+        File dbFile = new File(dataDir, "moonrider_scores.db");
         ScoreDatabase db = new ScoreDatabase(dbFile);
         db.init();
 
-        // Listen only on this computer (the browser needs "localhost" to allow the webcam).
-        HttpServer server = HttpServer.create(new InetSocketAddress("localhost", port), 0);
+        // Normally listen only on this computer (the browser needs "localhost" to allow the webcam).
+        // Inside Docker MOONRIDER_HOST=0.0.0.0, so "docker run -p 3000:3000" can reach it.
+        String host = envOr("MOONRIDER_HOST", "localhost");
+        HttpServer server = HttpServer.create(new InetSocketAddress(host, port), 0);
         server.createContext("/api/", new ScoreApiHandler(db));
         server.createContext("/", new StaticFileHandler(gameDir));
         ExecutorService pool = Executors.newFixedThreadPool(8);
@@ -64,5 +69,10 @@ public class MoonRiderServer {
         System.out.println("  Database:  " + dbFile.getAbsolutePath() + " (SQLite)");
         System.out.println(line);
         System.out.println("  Open the game in Chrome or Edge. Press Ctrl+C to stop.");
+    }
+
+    private static String envOr(String name, String fallback) {
+        String v = System.getenv(name);
+        return v == null || v.trim().isEmpty() ? fallback : v.trim();
     }
 }

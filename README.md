@@ -1,6 +1,8 @@
 # Moon Rider AR – Webcam-Based AR Rhythm Game Using Real-Time Hand Tracking
 
 ### Play now: **https://eersakiraht.github.io/moonrider-ar/**
+**Java backend & Docker:** https://eersakiraht.github.io/moonrider-ar/docker.html
+
 Open the link in **Google Chrome** or **Microsoft Edge** on a laptop with a webcam, click **Allow** for the
 camera, stand 1.5–2 m away and raise your hands. Songs load from beatsaver.com (internet needed).
 
@@ -124,6 +126,28 @@ Try it in the browser: http://localhost:3000/api/scores
 | accuracy | REAL (0–100) |
 | rank | TEXT (S, A, B, C, D, F) |
 | played_at | INTEGER (milliseconds since 1970) |
+
+## Run with Docker
+The Java backend (`moonrider-server.jar`) is packaged in a **Docker image** together with Java, the SQLite
+JDBC driver and the game files, so the full version runs anywhere with one command – no Java or Eclipse setup.
+
+```
+docker run -p 3000:3000 -v moonrider-data:/app/data ghcr.io/eersakiraht/moonrider-ar
+```
+Then open http://localhost:3000 in Chrome or Edge. Scores are saved by the Java server in SQLite
+(`moonrider_scores.db`, kept in the `moonrider-data` volume).
+
+- **`Dockerfile`** – starts from a Java 17 runtime image, copies `moonrider-server.jar`, `lib/` and the game,
+  and runs `java -jar moonrider-server.jar /app/game 3000`.
+- **`.github/workflows/docker.yml`** – on every push GitHub builds the image, publishes it to
+  GitHub Packages (`ghcr.io/eersakiraht/moonrider-ar`) and checks that the container starts.
+- **github.io page:** https://eersakiraht.github.io/moonrider-ar/docker.html – the Docker command plus downloads of
+  the `.jar` and a ready-to-run Java version (`moonrider-ar-java.zip`).
+- Build it yourself: `docker build -t moonrider-ar .` then `docker run -p 3000:3000 moonrider-ar`.
+- GitHub Pages can only host files, so the game at the github.io link runs in the browser (scores kept in the
+  browser); the Docker image / `.jar` is the version with the Java backend and database.
+- The server reads two optional settings: `MOONRIDER_HOST` (default `localhost`; `0.0.0.0` in Docker) and
+  `MOONRIDER_DATA` (folder for the database; `/app/data` in Docker).
 
 ## Rebuild the jar (optional)
 ```

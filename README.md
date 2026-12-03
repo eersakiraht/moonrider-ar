@@ -55,9 +55,6 @@ hand tracking, the menu changes and the Java backend listed below.
 
 Tips: bright room, plain background, both hands inside the camera picture.
 
-> **Scores on the github.io link** are kept in your browser (GitHub Pages can only host static files).
-> **Run the Java server** (below) to store scores in the SQLite database through the REST API.
-
 ## Architecture
 ```
  Browser (Chrome / Edge)                          Java backend (java-server/)

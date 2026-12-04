@@ -1,8 +1,6 @@
 # Moon Rider AR – Webcam-Based AR Rhythm Game Using Real-Time Hand Tracking
 
 ### Play now: **https://eersakiraht.github.io/moonrider-ar/**
-**Java backend & Docker:** https://eersakiraht.github.io/moonrider-ar/docker.html
-
 Open the link in **Google Chrome** or **Microsoft Edge** on a laptop with a webcam, click **Allow** for the
 camera, stand 1.5–2 m away and raise your hands. Songs load from beatsaver.com (internet needed).
 
@@ -140,8 +138,6 @@ Then open http://localhost:3000 in Chrome or Edge. Scores are saved by the Java 
   and runs `java -jar moonrider-server.jar /app/game 3000`.
 - **`.github/workflows/docker.yml`** – on every push GitHub builds the image, publishes it to
   GitHub Packages (`ghcr.io/eersakiraht/moonrider-ar`) and checks that the container starts.
-- **github.io page:** https://eersakiraht.github.io/moonrider-ar/docker.html – the Docker command plus downloads of
-  the `.jar` and a ready-to-run Java version (`moonrider-ar-java.zip`).
 - Build it yourself: `docker build -t moonrider-ar .` then `docker run -p 3000:3000 moonrider-ar`.
 - GitHub Pages can only host files, so the game at the github.io link runs in the browser (scores kept in the
   browser); the Docker image / `.jar` is the version with the Java backend and database.

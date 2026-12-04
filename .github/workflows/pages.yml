@@ -31,14 +31,6 @@ jobs:
           cp game/index.html _site/
           cp -r game/build game/assets game/vendor _site/
           touch _site/.nojekyll
-          # Java backend + Docker page and downloads (github.io/moonrider-ar/docker.html)
-          cp site/docker.html _site/docker.html
-          mkdir -p _site/download pkg/moonrider-ar-java/java-server pkg/moonrider-ar-java/game
-          cp java-server/moonrider-server.jar _site/download/
-          cp -r java-server/moonrider-server.jar java-server/lib pkg/moonrider-ar-java/java-server/
-          cp -r game/index.html game/build game/assets game/vendor pkg/moonrider-ar-java/game/
-          cp START-GAME.bat README.md Dockerfile pkg/moonrider-ar-java/
-          (cd pkg && zip -qr ../_site/download/moonrider-ar-java.zip moonrider-ar-java)
 
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

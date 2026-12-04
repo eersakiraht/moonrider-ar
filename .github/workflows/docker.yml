@@ -24,12 +24,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Build for normal PCs (amd64) and Apple-chip Macs (arm64).
+      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/moonrider-ar:latest
@@ -42,3 +45,15 @@ jobs:
           curl -fs http://localhost:3000/api/info
           curl -fs -o /dev/null http://localhost:3000/
           docker logs mr
+
+      # Anyone (not logged in to GitHub) must be able to download the image.
+      - name: Check the image is public
+        run: |
+          docker logout ghcr.io
+          docker rmi ghcr.io/${{ github.repository_owner }}/moonrider-ar:latest || true
+          if docker pull ghcr.io/${{ github.repository_owner }}/moonrider-ar:latest; then
+            echo "PUBLIC: anyone can run the image"
+          else
+            echo "::error::The image is PRIVATE. Open the repo -> Packages -> moonrider-ar -> Package settings -> Change visibility -> Public"
+            exit 1
+          fi

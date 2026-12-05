@@ -18,7 +18,8 @@
  *   (default)       newer MediaPipe Hand Landmarker in a background worker, so the game draws at
  *                   full speed while tracking; falls back to the classic tracker if it can't start
  *   ?tracker=classic the original MediaPipe Hands tracker on the page's main thread
- *   ?delegate=gpu   run the background tracker on the graphics chip instead of the CPU
+ *   ?delegate=gpu   run the background tracker on the graphics chip (default: picks the faster
+ *   ?delegate=cpu   of CPU / graphics chip automatically on the first frames)
  *   ?space=true     start with the space background instead of the camera
  *   ?camera=back    use the back camera (default on phones/tablets) and hit with fingertips
  *   ?camera=front   use the front/laptop webcam (default on laptops) and hit with your palms
@@ -41,8 +42,17 @@ const TASKS_PATH = 'vendor/mediapipe-tasks/';
 const TASKS_MODEL = 'hand_landmarker_lite.task';
 const TRACKER_PARAM = getParam('tracker'); // 'new' | 'classic'
 const USE_TASKS = TRACKER_PARAM !== 'classic'; // default: background tracker
-// CPU keeps the graphics chip free for the game; ?delegate=gpu tries the graphics chip first.
-const TASKS_DELEGATES = getParam('delegate') === 'gpu' ? ['GPU', 'CPU'] : ['CPU', 'GPU'];
+// The background tracker can run on the CPU or the graphics chip. The first time on a computer
+// the game times both (each in a fresh worker) and remembers the faster one.
+// ?delegate=cpu or ?delegate=gpu fixes the choice; ?delegate=auto re-tests.
+const DELEGATE_PARAM = (getParam('delegate') || '').toUpperCase();
+const PICK_KEY = 'moonriderTrackerDelegate';
+const PICK_WARMUP = 8;      // first results of a new worker are slower: not timed
+const PICK_FRAMES = 30;     // results timed per delegate
+const PICK_QUICK = 5;       // stop timing early if clearly too slow:
+const PICK_TOO_SLOW_MS = 80;
+const TASKS_INPUT_WIDTH = 480;  // pictures sent to the tracker are scaled to this width
+const TASKS_MAX_IN_FLIGHT = 2;  // next picture is prepared while the tracker works on the last one
 const REACH = parseFloat(getParam('reach')) || 1.15;
 const HAND_DEPTH = { classic: 0.75, punch: 0.8, ride: 0.8 }; // metres in front of the camera
 // Sword mode on a flat screen: the blade stands up out of your hand (leaning into the scene)
@@ -283,6 +293,23 @@ AFRAME.registerSystem('webcam-hands', {
 
   // ---- Newer tracker: MediaPipe Tasks Hand Landmarker in a background worker
   loadTasksTracker: function () {
+    if (!this.pick) { this.pick = this.makePickPlan(); }
+    this.startTasksWorker(this.pick.current);
+  },
+
+  // Which delegate(s) to use: fixed by URL, remembered from an earlier test, or test both.
+  makePickPlan: function () {
+    if (DELEGATE_PARAM === 'CPU' || DELEGATE_PARAM === 'GPU') {
+      return { current: DELEGATE_PARAM, queue: [], testing: false, results: {} };
+    }
+    const saved = DELEGATE_PARAM === 'AUTO' ? null : safeGet(PICK_KEY);
+    if (saved === 'CPU' || saved === 'GPU') {
+      return { current: saved, queue: [], testing: false, results: {} };
+    }
+    return { current: 'GPU', queue: ['CPU'], testing: true, results: {} };
+  },
+
+  startTasksWorker: function (delegate) {
     this.trackerKind = 'new';
     this.trackerReady = false;
     this.busy = false;
@@ -306,8 +333,13 @@ AFRAME.registerSystem('webcam-hands', {
       bundleUrl: abs(TASKS_PATH + 'vision_bundle.mjs'),
       wasmUrl: abs(TASKS_PATH + 'wasm'),
       modelUrl: abs(TASKS_PATH + TASKS_MODEL),
-      delegates: TASKS_DELEGATES
+      // While testing, only the delegate being tested; otherwise fall back to the other one.
+      delegates: this.pick.testing ? [delegate] : [delegate, delegate === 'GPU' ? 'CPU' : 'GPU']
     });
+    this.inFlight = 0;
+    this.pickCount = 0;
+    this.pickSum = 0;
+    this.pickFpsSum = 0;
   },
 
   onWorkerMessage: function (worker, msg) {
@@ -315,14 +347,25 @@ AFRAME.registerSystem('webcam-hands', {
     if (msg.type === 'ready') {
       this.tasksDelegate = msg.delegate;
       this.trackerReady = true;
+      this.inFlight = 0;
       this.busy = false;
       this.lastResultAt = performance.now();
-      this.setStatus('wcTracker', 'ready · new ' + msg.delegate, true);
+      this.setStatus('wcTracker', 'ready · new ' + msg.delegate + (this.pick.testing ? ' (testing…)' : ''), true);
     } else if (msg.type === 'error') {
+      if (this.pick && this.pick.testing) {
+        // This delegate doesn't work here: count it as failed and test the next one.
+        this.pick.results[this.pick.current] = { ms: Infinity, fps: 0 };
+        this.nextPick();
+        return;
+      }
       this.tasksFallback(msg.message);
+    } else if (msg.type === 'skipped' || msg.type === 'frameError') {
+      this.frameDone();
+      if (msg.type === 'frameError') { console.warn('[webcam-hands] new tracker frame error', msg.message); }
     } else if (msg.type === 'result') {
-      this.busy = false;
-      this.tasksMs = msg.ms;
+      this.frameDone();
+      this.tasksMs = this.tasksMs ? this.tasksMs * 0.8 + msg.ms * 0.2 : msg.ms;
+      if (this.pick && this.pick.testing) { this.recordPick(msg.ms); }
       const mirror = this.facing === 'front'; // the front camera picture is shown mirrored
       const out = { multiHandLandmarks: [], multiHandedness: [] };
       const lms = msg.landmarks || [];
@@ -332,10 +375,62 @@ AFRAME.registerSystem('webcam-hands', {
         out.multiHandedness.push({ label: (msg.handedness && msg.handedness[i]) || 'Right' });
       }
       this.onResults(out);
-    } else if (msg.type === 'frameError') {
-      this.busy = false;
-      console.warn('[webcam-hands] new tracker frame error', msg.message);
     }
+  },
+
+  // Delegate test: time the tracker (and note the game fps) for this delegate.
+  recordPick: function (ms) {
+    this.pickCount++;
+    if (this.pickCount <= PICK_WARMUP) { return; }
+    this.pickSum += ms;
+    this.pickFpsSum += this.lastGameFps || 0;
+    const n = this.pickCount - PICK_WARMUP;
+    const avg = this.pickSum / n;
+    if (n < PICK_FRAMES && !(n >= PICK_QUICK && avg > PICK_TOO_SLOW_MS)) { return; }
+    this.pick.results[this.pick.current] = { ms: avg, fps: this.pickFpsSum / n };
+    this.nextPick();
+  },
+
+  // Test the next delegate, or settle on the best one and remember it.
+  nextPick: function () {
+    const pick = this.pick;
+    let next;
+    if (pick.queue.length) {
+      next = pick.queue.shift();
+    } else {
+      // Fastest tracker wins, unless it makes the game itself draw noticeably slower.
+      const r = pick.results;
+      const ok = d => r[d] && isFinite(r[d].ms);
+      let best = ok('CPU') ? 'CPU' : 'GPU';
+      if (ok('CPU') && ok('GPU')) {
+        const gpuFaster = r.GPU.ms < r.CPU.ms;
+        const gpuSlowsGame = r.GPU.fps < r.CPU.fps * 0.85;
+        best = gpuFaster && !gpuSlowsGame ? 'GPU' : 'CPU';
+      }
+      const fmt = d => d + ' ' + (ok(d) ? Math.round(r[d].ms) + ' ms (game ' + Math.round(r[d].fps) + ' fps)' : 'failed');
+      console.log('[webcam-hands] tracker test: ' + fmt('GPU') + ', ' + fmt('CPU') + ' → using ' + best);
+      pick.testing = false;
+      safeSet(PICK_KEY, best);
+      if (best === pick.current && this.trackerReady) {
+        this.setStatus('wcTracker', 'ready · new ' + best, true);
+        return;
+      }
+      next = best;
+    }
+    pick.current = next;
+    // Fresh worker for the next delegate (a running tracker can't switch).
+    const old = this.tracker;
+    this.tracker = null;
+    this.trackerReady = false;
+    if (old && old.terminate) { old.terminate(); }
+    this.startTasksWorker(next);
+  },
+
+  // One picture came back from the worker.
+  frameDone: function () {
+    this.inFlight = Math.max(0, (this.inFlight || 0) - 1);
+    this.busy = this.inFlight >= TASKS_MAX_IN_FLIGHT;
+    this.sendStart = performance.now(); // watchdog: the worker is still answering
   },
 
   // The newer tracker could not start: use the classic one.
@@ -352,13 +447,19 @@ AFRAME.registerSystem('webcam-hands', {
   // Sends the current camera frame to the worker (one frame at a time).
   sendTasksFrame: function (video, now) {
     const worker = this.tracker;
-    this.busy = true;
-    this.sendStart = now;
-    createImageBitmap(video).then(bitmap => {
+    if (!this.inFlight) { this.sendStart = now; }
+    this.inFlight = (this.inFlight || 0) + 1;
+    this.busy = this.inFlight >= TASKS_MAX_IN_FLIGHT;
+    // Smaller picture = less to copy and prepare; the tracker works on ~200 px crops anyway.
+    const vw = video.videoWidth || 640;
+    const vh = video.videoHeight || 480;
+    const w = Math.min(vw, TASKS_INPUT_WIDTH);
+    const h = Math.round(w * vh / vw);
+    createImageBitmap(video, { resizeWidth: w, resizeHeight: h, resizeQuality: 'medium' }).then(bitmap => {
       if (this.tracker !== worker) { bitmap.close(); return; }
       worker.postMessage({ type: 'frame', bitmap: bitmap, ts: now }, [bitmap]);
     }).catch(err => {
-      if (this.tracker === worker) { this.busy = false; }
+      if (this.tracker === worker) { this.frameDone(); }
       console.warn('[webcam-hands] frame grab failed', err);
     });
   },
@@ -404,6 +505,7 @@ AFRAME.registerSystem('webcam-hands', {
     if (!this.gameFpsStart) { this.gameFpsStart = now; }
     if (now - this.gameFpsStart >= 1000) {
       const fps = Math.round(this.gameFrames * 1000 / (now - this.gameFpsStart));
+      this.lastGameFps = fps;
       if (!this.gameFpsEl) { this.gameFpsEl = document.getElementById('wcGameFps'); }
       if (this.gameFpsEl) {
         this.gameFpsEl.textContent = fps + ' fps';
@@ -522,7 +624,10 @@ AFRAME.registerSystem('webcam-hands', {
     if (now - this.fpsStart > 1000) {
       const fps = Math.round(this.trackedFrames * 1000 / (now - this.fpsStart));
       const el = document.getElementById('wcFps');
-      if (el) { el.textContent = '(' + fps + ' fps)'; }
+      if (el) {
+        el.textContent = '(' + fps + ' fps' +
+          (this.trackerKind === 'new' && this.tasksMs ? ' · ' + Math.round(this.tasksMs) + ' ms' : '') + ')';
+      }
       this.trackedFrames = 0;
       this.fpsStart = now;
     }

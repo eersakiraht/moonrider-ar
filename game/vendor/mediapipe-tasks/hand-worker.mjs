@@ -2,13 +2,15 @@
 //
 // Runs MediaPipe Hand Landmarker away from the page's main thread, so drawing the game never
 // has to wait for the tracker. The page sends camera frames (ImageBitmap) and gets back the
-// hand landmarks for each frame.
+// hand landmarks for each frame. One worker = one delegate (CPU or graphics chip); the page
+// compares delegates by starting fresh workers, because a running tracker can't switch.
 //
-// Messages in:  {type:'init', bundleUrl, wasmUrl, modelUrl, delegates:['CPU','GPU']}
+// Messages in:  {type:'init', bundleUrl, wasmUrl, modelUrl, delegates:['GPU','CPU']}
 //               {type:'frame', bitmap, ts}
 //               {type:'close'}
 // Messages out: {type:'ready', delegate} | {type:'error', message}
-//               {type:'result', landmarks, handedness, ms} | {type:'frameError', message}
+//               every frame gets exactly one of:
+//               {type:'result', landmarks, handedness, ms} | {type:'skipped'} | {type:'frameError', message}
 
 let landmarker = null;
 let lastTs = 0;
@@ -47,7 +49,11 @@ self.onmessage = function (evt) {
     init(msg).catch(err => self.postMessage({ type: 'error', message: errText(err) }));
   } else if (msg.type === 'frame') {
     const bitmap = msg.bitmap;
-    if (!landmarker) { bitmap.close(); return; }
+    if (!landmarker) {
+      bitmap.close();
+      self.postMessage({ type: 'skipped' });
+      return;
+    }
     const ts = Math.max(Math.round(msg.ts), lastTs + 1); // timestamps must always increase
     lastTs = ts;
     const t0 = performance.now();
@@ -55,7 +61,9 @@ self.onmessage = function (evt) {
     try {
       res = landmarker.detectForVideo(bitmap, ts);
     } catch (err) {
+      bitmap.close();
       self.postMessage({ type: 'frameError', message: errText(err) });
+      return;
     }
     bitmap.close();
     const hd = res ? (res.handedness || res.handednesses || []) : [];

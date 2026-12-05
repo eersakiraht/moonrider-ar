@@ -18,6 +18,7 @@
  *   (default)       newer MediaPipe Hand Landmarker in a background worker, so the game draws at
  *                   full speed while tracking; falls back to the classic tracker if it can't start
  *   ?tracker=classic the original MediaPipe Hands tracker on the page's main thread
+ *   ?lead=40        draw the hands 40 ms further ahead (predicts more; try 20–60 if hands feel late)
  *   ?delegate=gpu   run the background tracker on the graphics chip (default: picks the faster
  *   ?delegate=cpu   of CPU / graphics chip automatically on the first frames)
  *   ?space=true     start with the space background instead of the camera
@@ -69,8 +70,14 @@ const LOST_TIMEOUT = 300; // ms without tracking before a hand is hidden
 // Responsiveness: One-Euro filter (steady when still, instant when moving fast) + prediction.
 const FILTER_MIN_CUTOFF = 1.5; // Hz, lower = steadier when the hand is still
 const FILTER_BETA = 40;        // higher = less lag on fast movement
-const LATENCY_S = 0.06;        // camera + tracking delay we predict ahead to cover
-const PREDICT_MAX_S = 0.15;    // never predict further ahead than this
+const LATENCY_S = 0.06;        // classic tracker: camera + tracking delay we predict ahead to cover
+// Background tracker: each picture's real age is measured from the moment the webcam captured it
+// (requestVideoFrameCallback), so prediction covers exactly the delay of that picture, plus:
+const DISPLAY_LATENCY_S = 0.02; // time until the drawn frame reaches the screen
+// Extra prediction you can add (or remove) by feel: ?lead=40 draws hands 40 ms further ahead.
+const LEAD_PARAM = parseFloat(getParam('lead'));
+const EXTRA_LEAD_S = isFinite(LEAD_PARAM) ? Math.min(0.12, Math.max(-0.06, LEAD_PARAM / 1000)) : 0;
+const PREDICT_MAX_S = 0.2;     // never predict further ahead than this
 const PREDICT_MAX_DIST = 0.15; // max prediction jump (fraction of the camera image)
 const PLAY_CAMERA_Z = 0.5;     // Moon Rider's normal camera position
 // Step back in the menu so the whole menu fits (less on phones, where the screen is small).
@@ -105,6 +112,7 @@ AFRAME.registerSystem('webcam-hands', {
     this.air = { x: 0, y: 0, has: false, dwellEl: null, dwellStart: 0, cooldownUntil: 0 };
     this.tmpV = new THREE.Vector3();
     this.processFrame = this.processFrame.bind(this);
+    this.onVideoFrame = this.onVideoFrame.bind(this);
 
     this.buildDom();
     this.startCamera();
@@ -259,6 +267,11 @@ AFRAME.registerSystem('webcam-hands', {
         this.frameLoopStarted = true;
         requestAnimationFrame(this.processFrame);
       }
+      // Background tracker: send each camera picture the moment it arrives, with its capture time.
+      if (!this.videoFrameLoop && 'requestVideoFrameCallback' in this.video) {
+        this.videoFrameLoop = true;
+        this.video.requestVideoFrameCallback(this.onVideoFrame);
+      }
     }).catch(err => {
       console.error('[webcam-hands] camera error', err);
       this.setStatus('wcCam', 'blocked', false);
@@ -374,6 +387,9 @@ AFRAME.registerSystem('webcam-hands', {
         // Labels already describe the player's own hands for an unmirrored camera picture.
         out.multiHandedness.push({ label: (msg.handedness && msg.handedness[i]) || 'Right' });
       }
+      out.captureTime = msg.ts;
+      const age = performance.now() - msg.ts;
+      this.tasksDelay = this.tasksDelay ? this.tasksDelay * 0.85 + age * 0.15 : age;
       this.onResults(out);
     }
   },
@@ -444,8 +460,19 @@ AFRAME.registerSystem('webcam-hands', {
     this.loadTracker();
   },
 
+  // A new camera picture arrived (requestVideoFrameCallback).
+  onVideoFrame: function (now, meta) {
+    this.video.requestVideoFrameCallback(this.onVideoFrame);
+    if (this.trackerKind !== 'new' || !this.trackerReady || !this.tracker || this.busy) { return; }
+    // When the webcam took this picture (falls back to when it was handed to the page).
+    let cap = meta && (meta.captureTime || meta.presentationTime);
+    const tNow = performance.now();
+    if (!cap || cap > tNow || tNow - cap > 500) { cap = tNow; }
+    this.sendTasksFrame(this.video, tNow, cap);
+  },
+
   // Sends the current camera frame to the worker (one frame at a time).
-  sendTasksFrame: function (video, now) {
+  sendTasksFrame: function (video, now, captureTime) {
     const worker = this.tracker;
     if (!this.inFlight) { this.sendStart = now; }
     this.inFlight = (this.inFlight || 0) + 1;
@@ -457,7 +484,7 @@ AFRAME.registerSystem('webcam-hands', {
     const h = Math.round(w * vh / vw);
     createImageBitmap(video, { resizeWidth: w, resizeHeight: h, resizeQuality: 'medium' }).then(bitmap => {
       if (this.tracker !== worker) { bitmap.close(); return; }
-      worker.postMessage({ type: 'frame', bitmap: bitmap, ts: now }, [bitmap]);
+      worker.postMessage({ type: 'frame', bitmap: bitmap, ts: captureTime || now }, [bitmap]);
     }).catch(err => {
       if (this.tracker === worker) { this.frameDone(); }
       console.warn('[webcam-hands] frame grab failed', err);
@@ -594,7 +621,8 @@ AFRAME.registerSystem('webcam-hands', {
     if (video.currentTime === this.lastVideoTime) { return; }
     this.lastVideoTime = video.currentTime;
     if (this.trackerKind === 'new') {
-      this.sendTasksFrame(video, now);
+      // (With requestVideoFrameCallback, onVideoFrame sends the pictures instead.)
+      if (!this.videoFrameLoop) { this.sendTasksFrame(video, now, now); }
       return;
     }
     this.busy = true;
@@ -626,7 +654,8 @@ AFRAME.registerSystem('webcam-hands', {
       const el = document.getElementById('wcFps');
       if (el) {
         el.textContent = '(' + fps + ' fps' +
-          (this.trackerKind === 'new' && this.tasksMs ? ' · ' + Math.round(this.tasksMs) + ' ms' : '') + ')';
+          (this.trackerKind === 'new' && this.tasksMs ? ' · ' + Math.round(this.tasksMs) + ' ms' : '') +
+          (this.trackerKind === 'new' && this.tasksDelay ? ' · delay ' + Math.round(this.tasksDelay) + ' ms' : '') + ')';
       }
       this.trackedFrames = 0;
       this.fpsStart = now;
@@ -657,11 +686,11 @@ AFRAME.registerSystem('webcam-hands', {
         : (info[i] && info[i].label === 'Left' ? 'left' : 'right');
       found.push({ x, y, angle, label });
     }
-    this.assignHands(found, now);
+    this.assignHands(found, now, results.captureTime);
   },
 
   // Decide which detection is the player's left / right hand.
-  assignHands: function (found, now) {
+  assignHands: function (found, now, captureTime) {
     const hands = this.hands;
     if (found.length >= 2) {
       // Front camera (mirror) and back camera (your own view): your left hand is on the left.
@@ -686,7 +715,9 @@ AFRAME.registerSystem('webcam-hands', {
         f.label = Math.hypot(f.x - prev.x, f.y - prev.y) < 0.25 ? prevLabel : (f.x < 0.5 ? 'left' : 'right');
       }
     }
-    const t = now / 1000;
+    // Background tracker: time samples by when the webcam captured them (exact motion speed and age).
+    const capMs = captureTime && captureTime <= now ? captureTime : now;
+    const t = capMs / 1000;
     for (const f of found) {
       const h = hands[f.label];
       if (now - h.seen > LOST_TIMEOUT) {
@@ -708,6 +739,8 @@ AFRAME.registerSystem('webcam-hands', {
         h.y = y;
       }
       h.sampleT = t;
+      h.capT = capMs;
+      h.measured = !!captureTime;
       if (now - h.seen > LOST_TIMEOUT) {
         h.angle = f.angle;
       } else {
@@ -867,7 +900,9 @@ AFRAME.registerSystem('webcam-hands', {
 
       // Predict slightly ahead (camera + tracking delay) so fast moves don't feel late.
       // (Sword mode looks a little further ahead to make up for the blade's glide smoothing.)
-      const ahead = Math.min((now - h.seen) / 1000 + LATENCY_S + (mode === 'classic' ? SABER_GLIDE_S : 0), PREDICT_MAX_S);
+      // Background tracker: the sample's real age (since the webcam took the picture) + screen delay.
+      const age = h.measured ? (now - h.capT) / 1000 + DISPLAY_LATENCY_S : (now - h.seen) / 1000 + LATENCY_S;
+      const ahead = Math.max(0, Math.min(age + EXTRA_LEAD_S + (mode === 'classic' ? SABER_GLIDE_S : 0), PREDICT_MAX_S));
       const px = h.x + clamp(h.vx * ahead, -PREDICT_MAX_DIST, PREDICT_MAX_DIST);
       const py = h.y + clamp(h.vy * ahead, -PREDICT_MAX_DIST, PREDICT_MAX_DIST);
       const ndc = this.toNdc(px, py);

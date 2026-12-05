@@ -18,7 +18,7 @@
  *   (default)       newer MediaPipe Hand Landmarker in a background worker, so the game draws at
  *                   full speed while tracking; falls back to the classic tracker if it can't start
  *   ?tracker=classic the original MediaPipe Hands tracker on the page's main thread
- *   ?lead=40        draw the hands 40 ms further ahead (predicts more; try 20–60 if hands feel late)
+ *   ?lead=60        extra prediction in ms on top of the measured delay (default 60; 0 = none)
  *   ?delegate=gpu   run the background tracker on the graphics chip (default: picks the faster
  *   ?delegate=cpu   of CPU / graphics chip automatically on the first frames)
  *   ?space=true     start with the space background instead of the camera
@@ -74,10 +74,12 @@ const LATENCY_S = 0.06;        // classic tracker: camera + tracking delay we pr
 // Background tracker: each picture's real age is measured from the moment the webcam captured it
 // (requestVideoFrameCallback), so prediction covers exactly the delay of that picture, plus:
 const DISPLAY_LATENCY_S = 0.02; // time until the drawn frame reaches the screen
-// Extra prediction you can add (or remove) by feel: ?lead=40 draws hands 40 ms further ahead.
+// Extra prediction on top of the measured delay (webcam delay the capture time doesn't include).
+// 60 ms felt best in play testing; ?lead=ms changes it (e.g. ?lead=40, ?lead=0).
+const DEFAULT_LEAD_MS = 60;
 const LEAD_PARAM = parseFloat(getParam('lead'));
-const EXTRA_LEAD_S = isFinite(LEAD_PARAM) ? Math.min(0.12, Math.max(-0.06, LEAD_PARAM / 1000)) : 0;
-const PREDICT_MAX_S = 0.2;     // never predict further ahead than this
+const EXTRA_LEAD_S = Math.min(0.12, Math.max(-0.06, (isFinite(LEAD_PARAM) ? LEAD_PARAM : DEFAULT_LEAD_MS) / 1000));
+const PREDICT_MAX_S = 0.25;    // never predict further ahead than this
 const PREDICT_MAX_DIST = 0.15; // max prediction jump (fraction of the camera image)
 const PLAY_CAMERA_Z = 0.5;     // Moon Rider's normal camera position
 // Step back in the menu so the whole menu fits (less on phones, where the screen is small).

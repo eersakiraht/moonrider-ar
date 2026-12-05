@@ -46,6 +46,8 @@ jobs:
           curl -fs -o /dev/null http://localhost:3000/
           # The newer hand tracker is a JavaScript module: it must be served as JavaScript.
           curl -fsI http://localhost:3000/vendor/mediapipe-tasks/vision_bundle.mjs | grep -i "content-type: text/javascript"
+          curl -fsI http://localhost:3000/vendor/mediapipe-tasks/hand-worker.mjs | grep -i "content-type: text/javascript"
+          curl -fs -o /dev/null http://localhost:3000/vendor/mediapipe-tasks/hand_landmarker_lite.task
           docker logs mr
 
       # Anyone (not logged in to GitHub) must be able to download the image.

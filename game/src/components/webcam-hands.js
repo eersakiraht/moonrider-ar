@@ -15,7 +15,10 @@
  *   ?webcam=false   original Moon Rider (no webcam)
  *   ?reach=1.3      amplify hand movement (default 1.15). Bigger = less arm movement needed.
  *   ?full=true      slower but more accurate hand model (default is the fast "lite" model)
- *   ?tracker=new    use the newer MediaPipe Hand Landmarker (GPU); falls back to the classic one
+ *   (default)       newer MediaPipe Hand Landmarker in a background worker, so the game draws at
+ *                   full speed while tracking; falls back to the classic tracker if it can't start
+ *   ?tracker=classic the original MediaPipe Hands tracker on the page's main thread
+ *   ?delegate=gpu   run the background tracker on the graphics chip instead of the CPU
  *   ?space=true     start with the space background instead of the camera
  *   ?camera=back    use the back camera (default on phones/tablets) and hit with fingertips
  *   ?camera=front   use the front/laptop webcam (default on laptops) and hit with your palms
@@ -30,13 +33,16 @@ const IS_MOBILE = AFRAME.utils.device.isMobile() || /Android|iPhone|iPad|iPod/i.
 const START_FACING = getParam('camera') === 'back' || getParam('camera') === 'front'
   ? getParam('camera') : (IS_MOBILE ? 'back' : 'front');
 const ASSET_PATH = 'vendor/mediapipe-hands/';
-// Newer MediaPipe tracker ("Hand Landmarker", MediaPipe Tasks): faster per frame on the GPU.
-// Its code is in vendor/mediapipe-tasks/, the model is downloaded from Google when the game starts.
-// If it cannot start, the game falls back to the classic tracker above.
+// Newer MediaPipe tracker ("Hand Landmarker", MediaPipe Tasks) running in a background worker
+// (vendor/mediapipe-tasks/hand-worker.mjs), so drawing the game never waits for hand tracking.
+// Uses Google's lite hand model (bundled, no download). If it cannot start, the game falls back
+// to the classic tracker above.
 const TASKS_PATH = 'vendor/mediapipe-tasks/';
-const TASKS_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const TASKS_MODEL = 'hand_landmarker_lite.task';
 const TRACKER_PARAM = getParam('tracker'); // 'new' | 'classic'
-const USE_TASKS = TRACKER_PARAM === 'new';
+const USE_TASKS = TRACKER_PARAM !== 'classic'; // default: background tracker
+// CPU keeps the graphics chip free for the game; ?delegate=gpu tries the graphics chip first.
+const TASKS_DELEGATES = getParam('delegate') === 'gpu' ? ['GPU', 'CPU'] : ['CPU', 'GPU'];
 const REACH = parseFloat(getParam('reach')) || 1.15;
 const HAND_DEPTH = { classic: 0.75, punch: 0.8, ride: 0.8 }; // metres in front of the camera
 // Sword mode on a flat screen: the blade stands up out of your hand (leaning into the scene)
@@ -275,82 +281,92 @@ AFRAME.registerSystem('webcam-hands', {
     document.head.appendChild(script);
   },
 
-  // ---- Newer tracker: MediaPipe Tasks Hand Landmarker
+  // ---- Newer tracker: MediaPipe Tasks Hand Landmarker in a background worker
   loadTasksTracker: function () {
     this.trackerKind = 'new';
+    this.trackerReady = false;
+    this.busy = false;
     this.setStatus('wcTracker', 'loading new tracker…', false);
-    const url = new URL(TASKS_PATH + 'vision_bundle.mjs', window.location.href).href;
-    // (Plain browser import, kept out of the webpack bundle.)
-    const importModule = new Function('u', 'return import(u)');
-    importModule(url).then(vision => {
-      this.tasksVision = vision;
-      return vision.FilesetResolver.forVisionTasks(new URL(TASKS_PATH + 'wasm', window.location.href).href);
-    }).then(fileset => {
-      this.tasksFileset = fileset;
-      return this.createTasksTracker('GPU').catch(err => {
-        console.warn('[webcam-hands] GPU tracker failed, trying CPU', err);
-        return this.createTasksTracker('CPU');
-      });
-    }).catch(err => {
-      console.warn('[webcam-hands] new tracker unavailable, using the classic tracker', err);
-      this.tasksFailed = true;
-      this.loadTracker();
-    });
-  },
-
-  createTasksTracker: function (delegate) {
-    return this.tasksVision.HandLandmarker.createFromOptions(this.tasksFileset, {
-      baseOptions: { modelAssetPath: TASKS_MODEL_URL, delegate: delegate },
-      runningMode: 'VIDEO',
-      numHands: 2,
-      minHandDetectionConfidence: 0.5,
-      minHandPresenceConfidence: 0.5,
-      minTrackingConfidence: 0.4
-    }).then(landmarker => {
-      this.tracker = landmarker;
-      this.tasksDelegate = delegate;
-      this.busy = false;
-      this.lastTasksTs = 0;
-      this.trackerReady = true;
-      this.lastResultAt = performance.now();
-      this.setStatus('wcTracker', 'ready · new ' + delegate, true);
-    });
-  },
-
-  // Runs the newer tracker on the current video frame (synchronous) and hands the result
-  // to the same code the classic tracker uses.
-  runTasksFrame: function (video, now) {
-    let ts = Math.max(Math.round(now), this.lastTasksTs + 1); // must always increase
-    this.lastTasksTs = ts;
-    let res;
+    const abs = path => new URL(path, window.location.href).href;
+    let worker;
     try {
-      res = this.tracker.detectForVideo(video, ts);
+      worker = new Worker(abs(TASKS_PATH + 'hand-worker.mjs'), { type: 'module' });
     } catch (err) {
-      console.warn('[webcam-hands] new tracker error', err);
+      this.tasksFallback(err);
       return;
     }
-    const mirror = this.facing === 'front'; // the front camera picture is shown mirrored
-    const lms = (res && res.landmarks) || [];
-    const hd = (res && (res.handedness || res.handednesses)) || [];
-    const out = { multiHandLandmarks: [], multiHandedness: [] };
-    for (let i = 0; i < lms.length; i++) {
-      out.multiHandLandmarks.push(mirror ? lms[i].map(p => ({ x: 1 - p.x, y: p.y, z: p.z })) : lms[i]);
-      const cat = hd[i] && hd[i][0];
-      // Labels already describe the player's own hands for an unmirrored camera picture.
-      out.multiHandedness.push({ label: cat ? cat.categoryName : 'Right' });
+    this.tracker = worker;
+    worker.onmessage = evt => this.onWorkerMessage(worker, evt.data);
+    worker.onerror = evt => {
+      if (this.tracker !== worker) { return; }
+      this.tasksFallback(evt.message || 'worker error');
+    };
+    worker.postMessage({
+      type: 'init',
+      bundleUrl: abs(TASKS_PATH + 'vision_bundle.mjs'),
+      wasmUrl: abs(TASKS_PATH + 'wasm'),
+      modelUrl: abs(TASKS_PATH + TASKS_MODEL),
+      delegates: TASKS_DELEGATES
+    });
+  },
+
+  onWorkerMessage: function (worker, msg) {
+    if (this.tracker !== worker) { return; } // an old worker that was replaced
+    if (msg.type === 'ready') {
+      this.tasksDelegate = msg.delegate;
+      this.trackerReady = true;
+      this.busy = false;
+      this.lastResultAt = performance.now();
+      this.setStatus('wcTracker', 'ready · new ' + msg.delegate, true);
+    } else if (msg.type === 'error') {
+      this.tasksFallback(msg.message);
+    } else if (msg.type === 'result') {
+      this.busy = false;
+      this.tasksMs = msg.ms;
+      const mirror = this.facing === 'front'; // the front camera picture is shown mirrored
+      const out = { multiHandLandmarks: [], multiHandedness: [] };
+      const lms = msg.landmarks || [];
+      for (let i = 0; i < lms.length; i++) {
+        out.multiHandLandmarks.push(mirror ? lms[i].map(p => ({ x: 1 - p.x, y: p.y, z: p.z })) : lms[i]);
+        // Labels already describe the player's own hands for an unmirrored camera picture.
+        out.multiHandedness.push({ label: (msg.handedness && msg.handedness[i]) || 'Right' });
+      }
+      this.onResults(out);
+    } else if (msg.type === 'frameError') {
+      this.busy = false;
+      console.warn('[webcam-hands] new tracker frame error', msg.message);
     }
-    this.onResults(out);
+  },
+
+  // The newer tracker could not start: use the classic one.
+  tasksFallback: function (why) {
+    console.warn('[webcam-hands] new tracker unavailable, using the classic tracker:', why);
+    const worker = this.tracker;
+    this.tracker = null;
+    if (worker && worker.terminate) { worker.terminate(); }
+    this.tasksFailed = true;
+    this.trackerReady = false;
+    this.loadTracker();
+  },
+
+  // Sends the current camera frame to the worker (one frame at a time).
+  sendTasksFrame: function (video, now) {
+    const worker = this.tracker;
+    this.busy = true;
+    this.sendStart = now;
+    createImageBitmap(video).then(bitmap => {
+      if (this.tracker !== worker) { bitmap.close(); return; }
+      worker.postMessage({ type: 'frame', bitmap: bitmap, ts: now }, [bitmap]);
+    }).catch(err => {
+      if (this.tracker === worker) { this.busy = false; }
+      console.warn('[webcam-hands] frame grab failed', err);
+    });
   },
 
   // Creates (or re-creates, after a stall) the MediaPipe hand tracker.
   createTracker: function () {
-    if (this.trackerKind === 'new' && this.tasksFileset) {
-      this.trackerReady = false;
-      this.createTasksTracker(this.tasksDelegate || 'GPU').catch(err => {
-        console.warn('[webcam-hands] new tracker restart failed, using the classic tracker', err);
-        this.tasksFailed = true;
-        this.loadTracker();
-      });
+    if (this.trackerKind === 'new' && !this.tasksFailed) {
+      this.loadTasksTracker();
       return;
     }
     {
@@ -433,6 +449,7 @@ AFRAME.registerSystem('webcam-hands', {
     this.tracker = null;
     this.trackerReady = false;
     const done = () => { this.restarting = false; this.createTracker(); };
+    if (old && old.terminate) { old.terminate(); done(); return; } // background worker
     try {
       Promise.resolve(old && old.close()).catch(() => {}).then(done);
     } catch (e) { done(); }
@@ -475,7 +492,7 @@ AFRAME.registerSystem('webcam-hands', {
     if (video.currentTime === this.lastVideoTime) { return; }
     this.lastVideoTime = video.currentTime;
     if (this.trackerKind === 'new') {
-      this.runTasksFrame(video, now);
+      this.sendTasksFrame(video, now);
       return;
     }
     this.busy = true;

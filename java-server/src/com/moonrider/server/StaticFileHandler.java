@@ -30,6 +30,7 @@ public class StaticFileHandler implements HttpHandler {
         MIME.put("svg", "image/svg+xml");
         MIME.put("ico", "image/x-icon");
         MIME.put("wasm", "application/wasm");
+        MIME.put("mjs", "text/javascript; charset=utf-8"); // JavaScript modules (MediaPipe Tasks)
         MIME.put("mp3", "audio/mpeg");
         MIME.put("ogg", "audio/ogg");
         MIME.put("wav", "audio/wav");

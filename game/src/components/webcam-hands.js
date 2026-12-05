@@ -15,6 +15,7 @@
  *   ?webcam=false   original Moon Rider (no webcam)
  *   ?reach=1.3      amplify hand movement (default 1.15). Bigger = less arm movement needed.
  *   ?full=true      slower but more accurate hand model (default is the fast "lite" model)
+ *   ?tracker=new    use the newer MediaPipe Hand Landmarker (GPU); falls back to the classic one
  *   ?space=true     start with the space background instead of the camera
  *   ?camera=back    use the back camera (default on phones/tablets) and hit with fingertips
  *   ?camera=front   use the front/laptop webcam (default on laptops) and hit with your palms
@@ -29,6 +30,13 @@ const IS_MOBILE = AFRAME.utils.device.isMobile() || /Android|iPhone|iPad|iPod/i.
 const START_FACING = getParam('camera') === 'back' || getParam('camera') === 'front'
   ? getParam('camera') : (IS_MOBILE ? 'back' : 'front');
 const ASSET_PATH = 'vendor/mediapipe-hands/';
+// Newer MediaPipe tracker ("Hand Landmarker", MediaPipe Tasks): faster per frame on the GPU.
+// Its code is in vendor/mediapipe-tasks/, the model is downloaded from Google when the game starts.
+// If it cannot start, the game falls back to the classic tracker above.
+const TASKS_PATH = 'vendor/mediapipe-tasks/';
+const TASKS_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const TRACKER_PARAM = getParam('tracker'); // 'new' | 'classic'
+const USE_TASKS = TRACKER_PARAM === 'new';
 const REACH = parseFloat(getParam('reach')) || 1.15;
 const HAND_DEPTH = { classic: 0.75, punch: 0.8, ride: 0.8 }; // metres in front of the camera
 // Sword mode on a flat screen: the blade stands up out of your hand (leaning into the scene)
@@ -58,6 +66,15 @@ const INDEX_TIP = 8;
 const HIDE_IN_CAMERA_MODE = [
   '#stage', '#curve', '#tunnelsContainer', '#platform', '#platformShadow', '#tube', '#sideGlows'
 ];
+
+// Big see-through glow layers of the space background. Each covers most of the screen, so on
+// integrated graphics they cost a lot (every pixel is drawn several times) for little visual gain.
+// They are switched off automatically if the game can't keep 45 fps in a song (?lite=true forces it,
+// ?lite=false never switches them off). Resolution is never lowered.
+const LITE_FX = ['#backglow', '#auroras', '#rings', '.stars'];
+const LITE_PARAM = getParam('lite');
+const LITE_FPS = 45;
+const LITE_AFTER_S = 3;
 
 window.MOONRIDER_WEBCAM = WEBCAM;
 
@@ -149,7 +166,8 @@ AFRAME.registerSystem('webcam-hands', {
     this.panel.id = 'webcamPanel';
     this.panel.innerHTML =
       '<div><b>WEBCAM MODE</b> · Camera: <span id="wcCam" class="no">starting…</span></div>' +
-      '<div>Tracker: <span id="wcTracker" class="no">loading…</span> <span id="wcFps"></span></div>' +
+      '<div>Tracker: <span id="wcTracker" class="no">loading…</span> <span id="wcFps"></span>' +
+      ' · Game: <span id="wcGameFps">–</span><span id="wcLite"></span></div>' +
       '<div>Left hand: <span id="wcLeft" class="no">✗</span> · Right hand: <span id="wcRight" class="no">✗</span></div>' +
       '<div class="full"><button id="wcBg">Background: camera (B)</button> ' +
       '<button id="wcCamSwitch">Camera: front (C)</button></div>' +
@@ -208,7 +226,8 @@ AFRAME.registerSystem('webcam-hands', {
       video: {
         width: { ideal: 640 },
         height: { ideal: 480 },
-        frameRate: { ideal: 30 },
+        // Ask for 60 pictures a second: 60 fps webcams halve the hand delay; others give 30.
+        frameRate: { ideal: 60 },
         facingMode: { ideal: this.facing === 'back' ? 'environment' : 'user' }
       }
     }).then(stream => {
@@ -216,7 +235,10 @@ AFRAME.registerSystem('webcam-hands', {
       this.video.srcObject = stream;
       return this.video.play();
     }).then(() => {
-      this.setStatus('wcCam', 'on (' + this.facing + ')', true);
+      const track = this.stream.getVideoTracks()[0];
+      const set = track && track.getSettings ? track.getSettings() : {};
+      this.cameraFps = Math.round(set.frameRate || 0);
+      this.setStatus('wcCam', 'on (' + this.facing + (this.cameraFps ? ', ' + this.cameraFps + ' fps' : '') + ')', true);
       if (!this.frameLoopStarted) {
         this.frameLoopStarted = true;
         requestAnimationFrame(this.processFrame);
@@ -241,6 +263,11 @@ AFRAME.registerSystem('webcam-hands', {
   },
 
   loadTracker: function () {
+    if (USE_TASKS && !this.tasksFailed) {
+      this.loadTasksTracker();
+      return;
+    }
+    this.trackerKind = 'classic';
     const script = document.createElement('script');
     script.src = ASSET_PATH + 'hands.js';
     script.onload = () => this.createTracker();
@@ -248,8 +275,84 @@ AFRAME.registerSystem('webcam-hands', {
     document.head.appendChild(script);
   },
 
+  // ---- Newer tracker: MediaPipe Tasks Hand Landmarker
+  loadTasksTracker: function () {
+    this.trackerKind = 'new';
+    this.setStatus('wcTracker', 'loading new tracker…', false);
+    const url = new URL(TASKS_PATH + 'vision_bundle.mjs', window.location.href).href;
+    // (Plain browser import, kept out of the webpack bundle.)
+    const importModule = new Function('u', 'return import(u)');
+    importModule(url).then(vision => {
+      this.tasksVision = vision;
+      return vision.FilesetResolver.forVisionTasks(new URL(TASKS_PATH + 'wasm', window.location.href).href);
+    }).then(fileset => {
+      this.tasksFileset = fileset;
+      return this.createTasksTracker('GPU').catch(err => {
+        console.warn('[webcam-hands] GPU tracker failed, trying CPU', err);
+        return this.createTasksTracker('CPU');
+      });
+    }).catch(err => {
+      console.warn('[webcam-hands] new tracker unavailable, using the classic tracker', err);
+      this.tasksFailed = true;
+      this.loadTracker();
+    });
+  },
+
+  createTasksTracker: function (delegate) {
+    return this.tasksVision.HandLandmarker.createFromOptions(this.tasksFileset, {
+      baseOptions: { modelAssetPath: TASKS_MODEL_URL, delegate: delegate },
+      runningMode: 'VIDEO',
+      numHands: 2,
+      minHandDetectionConfidence: 0.5,
+      minHandPresenceConfidence: 0.5,
+      minTrackingConfidence: 0.4
+    }).then(landmarker => {
+      this.tracker = landmarker;
+      this.tasksDelegate = delegate;
+      this.busy = false;
+      this.lastTasksTs = 0;
+      this.trackerReady = true;
+      this.lastResultAt = performance.now();
+      this.setStatus('wcTracker', 'ready · new ' + delegate, true);
+    });
+  },
+
+  // Runs the newer tracker on the current video frame (synchronous) and hands the result
+  // to the same code the classic tracker uses.
+  runTasksFrame: function (video, now) {
+    let ts = Math.max(Math.round(now), this.lastTasksTs + 1); // must always increase
+    this.lastTasksTs = ts;
+    let res;
+    try {
+      res = this.tracker.detectForVideo(video, ts);
+    } catch (err) {
+      console.warn('[webcam-hands] new tracker error', err);
+      return;
+    }
+    const mirror = this.facing === 'front'; // the front camera picture is shown mirrored
+    const lms = (res && res.landmarks) || [];
+    const hd = (res && (res.handedness || res.handednesses)) || [];
+    const out = { multiHandLandmarks: [], multiHandedness: [] };
+    for (let i = 0; i < lms.length; i++) {
+      out.multiHandLandmarks.push(mirror ? lms[i].map(p => ({ x: 1 - p.x, y: p.y, z: p.z })) : lms[i]);
+      const cat = hd[i] && hd[i][0];
+      // Labels already describe the player's own hands for an unmirrored camera picture.
+      out.multiHandedness.push({ label: cat ? cat.categoryName : 'Right' });
+    }
+    this.onResults(out);
+  },
+
   // Creates (or re-creates, after a stall) the MediaPipe hand tracker.
   createTracker: function () {
+    if (this.trackerKind === 'new' && this.tasksFileset) {
+      this.trackerReady = false;
+      this.createTasksTracker(this.tasksDelegate || 'GPU').catch(err => {
+        console.warn('[webcam-hands] new tracker restart failed, using the classic tracker', err);
+        this.tasksFailed = true;
+        this.loadTracker();
+      });
+      return;
+    }
     {
       try {
         this.trackerReady = false;
@@ -267,7 +370,7 @@ AFRAME.registerSystem('webcam-hands', {
         this.tracker.initialize().then(() => {
           this.trackerReady = true;
           this.lastResultAt = performance.now();
-          this.setStatus('wcTracker', 'ready', true);
+          this.setStatus('wcTracker', this.tasksFailed ? 'ready · classic (new failed)' : 'ready', true);
         }).catch(err => {
           console.error('[webcam-hands] tracker init failed', err);
           this.setStatus('wcTracker', 'failed', false);
@@ -277,6 +380,47 @@ AFRAME.registerSystem('webcam-hands', {
         this.setStatus('wcTracker', 'failed', false);
       }
     }
+  },
+
+  // How many pictures a second the game draws (shown next to the tracker speed).
+  countGameFps: function (now) {
+    this.gameFrames = (this.gameFrames || 0) + 1;
+    if (!this.gameFpsStart) { this.gameFpsStart = now; }
+    if (now - this.gameFpsStart >= 1000) {
+      const fps = Math.round(this.gameFrames * 1000 / (now - this.gameFpsStart));
+      if (!this.gameFpsEl) { this.gameFpsEl = document.getElementById('wcGameFps'); }
+      if (this.gameFpsEl) {
+        this.gameFpsEl.textContent = fps + ' fps';
+        this.gameFpsEl.className = fps >= 50 ? 'ok' : (fps >= 30 ? '' : 'no');
+      }
+      this.gameFrames = 0;
+      this.gameFpsStart = now;
+      this.checkLiteFx(fps);
+    }
+  },
+
+  // Switch the heavy glow layers off if the game is slow during a song (space background only;
+  // the camera background already hides the whole space scene).
+  checkLiteFx: function (fps) {
+    if (this.liteFx || LITE_PARAM === 'false') { return; }
+    const s = this.el.systems.state ? this.el.systems.state.state : {};
+    if (LITE_PARAM === 'true') { this.setLiteFx(true); return; }
+    if (!s.isPlaying || this.background !== 'space') { this.slowSeconds = 0; return; }
+    this.slowSeconds = fps < LITE_FPS ? (this.slowSeconds || 0) + 1 : 0;
+    if (this.slowSeconds >= LITE_AFTER_S) { this.setLiteFx(true); }
+  },
+
+  setLiteFx: function (on) {
+    this.liteFx = on;
+    for (const sel of LITE_FX) {
+      document.querySelectorAll(sel).forEach(el => { if (el.object3D) { el.object3D.visible = !on; } });
+    }
+    const side = document.getElementById('sideGlows');
+    if (side && on) { side.object3D.visible = false; }
+    if (this.gameFpsEl && on) { this.gameFpsEl.title = 'Lite effects on'; }
+    const lite = document.getElementById('wcLite');
+    if (lite) { lite.textContent = on ? ' · lite effects' : ''; }
+    console.log('[webcam-hands] lite effects ' + (on ? 'on' : 'off'));
   },
 
   // Throws away a stuck tracker and starts a fresh one.
@@ -330,6 +474,10 @@ AFRAME.registerSystem('webcam-hands', {
     if (!this.trackerReady || !this.tracker || this.busy || video.readyState < 2) { return; }
     if (video.currentTime === this.lastVideoTime) { return; }
     this.lastVideoTime = video.currentTime;
+    if (this.trackerKind === 'new') {
+      this.runTasksFrame(video, now);
+      return;
+    }
     this.busy = true;
     this.sendStart = now;
     const tracker = this.tracker;
@@ -529,7 +677,7 @@ AFRAME.registerSystem('webcam-hands', {
       const rules = {
         tunnelsContainer: s.isPlaying || s.isPaused,
         tube: !!s.isPlaying,
-        sideGlows: s.isPlaying || s.isPaused
+        sideGlows: (s.isPlaying || s.isPaused) && !this.liteFx
       };
       for (const el of this.hideEls) {
         el.object3D.visible = el.id in rules ? !!rules[el.id] : true;
@@ -541,6 +689,7 @@ AFRAME.registerSystem('webcam-hands', {
   tick: function () {
     if (!WEBCAM || !this.ready) { return; }
     const now = performance.now();
+    this.countGameFps(now);
     const state = this.el.systems.state ? this.el.systems.state.state : {};
     const mode = state.gameMode || 'classic';
     const camera = this.el.camera;
